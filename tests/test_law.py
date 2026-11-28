@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+from hashlib import sha256
 import os
 from types import SimpleNamespace
 import unittest
@@ -15,6 +17,62 @@ from shared.models import (ActivityMatch, ActivityRanking, AnswerPart, AnswerPla
 from shared.services.law import CONFIRM_SUBJECT, LawCorpus, LawIndex
 from src.law_eval import compare, read_inputs
 from src.main import create_app
+
+
+class LawSyncBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.index = LawIndex.__new__(LawIndex)
+        self.index.collection = "current_collection"
+        self.index.fingerprint = "current-fingerprint"
+        self.index.docs = {
+            "current:1": Document(page_content="유지한 본문", metadata={"source_url": "https://www.law.go.kr/new"}),
+            "current:2": Document(page_content="수정한 본문"),
+        }
+        self.index.runtime = SimpleNamespace(embeddings=Mock())
+        self.index.store = Mock()
+        self.conn = Mock()
+        self.profile = {"class": "test:Embeddings", "model": "test", "dimensions": 2}
+        digest = sha256("유지한 본문".encode()).hexdigest()
+        wrong_digest = sha256("수정한 본문".encode()).hexdigest()
+        self.conn.execute.return_value = [(digest, "유지한 본문", "[1.0,0.0]"),
+                                          (wrong_digest, "다른 본문", "[1.0,0.0]")]
+
+    def test_reuses_only_exact_input_and_writes_current_metadata(self):
+        embed = self.index.runtime.embeddings.embed_documents
+        embed.return_value = [[0.0, 1.0]]
+        self.assertEqual(self.index._sync_live_batch(self.conn, list(self.index.docs), self.profile), 1)
+        embed.assert_called_once_with(["수정한 본문"])
+        args, kwargs = self.index.store.add_embeddings.call_args
+        self.assertEqual(args, (["유지한 본문", "수정한 본문"], [[1.0, 0.0], [0.0, 1.0]]))
+        self.assertEqual(kwargs["ids"], ["current_collection:current:1", "current_collection:current:2"])
+        self.assertEqual(kwargs["metadatas"][0], {
+            "source_url": "https://www.law.go.kr/new", "fingerprint": "current-fingerprint",
+            "embedding_input_sha256": sha256("유지한 본문".encode()).hexdigest(),
+        })
+
+    def test_invalid_embedding_never_writes_batch(self):
+        embed = self.index.runtime.embeddings.embed_documents
+        for invalid in ([], [[1.0]], [[float("nan"), 1.0]]):
+            with self.subTest(invalid=invalid):
+                embed.return_value = invalid
+                with self.assertRaises(SharedException) as error:
+                    self.index._sync_live_batch(self.conn, list(self.index.docs), self.profile)
+                self.assertEqual(error.exception.error_code, "INVALID_LAW_INDEX_EMBEDDING")
+                self.index.store.add_embeddings.assert_not_called()
+
+    def test_existing_collection_with_different_profile_is_not_written(self):
+        self.index.ids = tuple(self.index.docs)
+        self.index.runtime.config = SimpleNamespace(embedding_class="other:Embeddings", embedding_model="test")
+        self.index.runtime.dimensions = 2
+        self.index.runtime.connect = Mock(return_value=nullcontext(self.conn))
+        self.conn.execute.return_value = Mock(fetchone=Mock(return_value=(self.profile, True)))
+        with patch.object(self.index, "_indexed", return_value={"current:1"}):
+            with self.assertRaises(SharedException) as error:
+                self.index._sync_live()
+        self.index.runtime.connect.assert_called_once()
+        self.assertEqual(error.exception.error_code, "LAW_EMBEDDING_PROFILE_MISMATCH")
+        self.index.runtime.embeddings.embed_documents.assert_not_called()
+        self.index.store.add_embeddings.assert_not_called()
 
 
 class LawApiTests(unittest.TestCase):
@@ -35,7 +93,10 @@ class LawApiTests(unittest.TestCase):
         self.assertEqual((first["statutes"], first["source_articles"], first["total_chunks"]), (17, 992, 1241))
         self.assertEqual(first["indexed_chunks"], 1241)
         self.assertEqual(first["batch_sizes"], [100] * 12 + [41])
+        self.assertEqual((first["embedded_chunks"], first["reused_chunks"]), (1241, 0))
+        self.assertEqual(first["embedding_batch_sizes"], first["batch_sizes"])
         self.assertEqual((second["indexed_chunks"], second["skipped_chunks"]), (0, 1241))
+        self.assertEqual((second["embedded_chunks"], second["reused_chunks"]), (0, 0))
         self.assertEqual(self.client.post("/v1/laws/sync", json={"documents": []}).status_code, 422)
 
     def test_exact_law_and_article(self):
@@ -341,6 +402,18 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(self.index._dense("질문", scope), keys[:1])
         self.assertEqual(search.call_args.kwargs["filter"],
                          {"fingerprint": self.index.fingerprint, "law_name": name})
+
+    def test_search_accepts_verified_input_hash_and_rejects_mismatch(self):
+        canonical = next(iter(self.index.docs.values()))
+        stored = Document(id=f"{self.index.collection}:{canonical.id}", page_content=canonical.page_content,
+                          metadata={**canonical.metadata, "fingerprint": self.index.fingerprint,
+                                    "embedding_input_sha256": sha256(canonical.page_content.encode()).hexdigest()})
+        with patch.object(self.index.store, "similarity_search_with_score", return_value=[(stored, 0.2)]):
+            self.assertEqual(self.index._dense("질문"), [canonical.id])
+            stored.metadata["embedding_input_sha256"] = "wrong"
+            with self.assertRaises(SharedException) as error:
+                self.index._dense("질문")
+        self.assertEqual(error.exception.error_code, "LAW_SOURCE_MISMATCH")
 
     def test_activity_rejects_excerpt_not_in_official_chunk(self):
         doc = next(iter(self.index.docs.values()))

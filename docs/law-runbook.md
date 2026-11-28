@@ -42,6 +42,16 @@ Invoke-CH4Post '/v1/laws/activity' @{ question = '조금 전에 물어본 주거
 
 서버는 시작할 때 공식 조문을 청킹한다. 두 동기화 경로는 준비된 청크 중 누락된 것만 적재한다. 미리보기는 요청 본문만 분할한다.
 
+### 판본 간 증분 동기화
+
+판본·청킹·모델로 계산한 기존 컬렉션 이름을 유지한다. 새 판본으로 처음 동기화하면 같은 개인 DB 스키마의 다른 컬렉션에서 임베딩 클래스·모델·차원, 청크 입력의 SHA-256과 본문이 모두 일치하는 벡터를 복사한다. 복사할 때는 새 판본의 조항 ID·시행일·공식 URL을 기록한다. 변경·신규 본문은 임베딩을 호출하고, 새 판본에서 빠진 조문은 그 판본에 적재하지 않는다. 기존 판본은 계속 조회할 수 있다.
+
+응답의 `indexed_chunks`는 이번에 저장한 수, `embedded_chunks`는 이번에 임베딩한 수, `reused_chunks`는 다른 판본에서 복사한 수다. `skipped_chunks`는 이번 판본에 저장되어 있던 수다. `batch_sizes`는 저장 묶음 크기, `embedding_batch_sizes`는 새 임베딩 요청에 포함된 청크 수다. 오프라인에서는 로컬 해시 임베딩만 사용한다.
+
+이 변경 전에 색인돼 임베딩 정보가 없는 컬렉션은 그대로 읽을 수 있다. 벡터 재사용은 출처가 확인되는 컬렉션부터 가능하다. 임베딩 정보가 없는 부분 적재본의 남은 청크를 같은 컬렉션에 채우거나 등록된 모델 설정과 다른 동기화를 요청하면 HTTP 409를 반환한다. 쓰기는 묶음별로 완료하므로 실패 후 같은 요청을 재실행하면 이미 저장한 묶음을 건너뛴다.
+
+격리 fixture용 DB 스키마에는 해당 스키마의 LangChain PGVector 테이블이 준비되어 있어야 한다. `search_path`만 바꾸면 뒤의 `public`에 있는 테이블이 사용될 수 있다.
+
 챗봇의 `hybrid_rerank`는 질문의 필수 요구를 최대 네 항목으로 나눈다. 기존 검색 후보에 항목별 BM25 근거와 공식 조문이 위임·인용한 연결 조문을 추가한다. 재정렬에서 필수 항목별 근거를 먼저 배치해 상위 5개로 답한다. 일부만 확인되면 `partial_evidence`와 `missing_requirements`를 반환하고, 확인된 답에만 출처를 붙인다. 전부 확인되지 않으면 `insufficient_evidence`와 빈 `sources`를 반환한다. 색인 준비 부족과 모델 오류는 HTTP 오류로 구분한다. `vector_only`는 비교 대조군으로 기존 경로를 따른다.
 
 실측에서는 같은 합성 질문에 묵시적 갱신·해지 이력을 주면 **주택임대차보호법 제6조의2**, 신고 금액·기한 이력을 주면 **부동산 거래신고 등에 관한 법률 제6조의2**가 각각 1위였다. 두 응답 모두 키워드·시맨틱 질의를 반환하는 경로를 실행했다.
@@ -88,26 +98,28 @@ Invoke-CH4Post '/v1/chatbot/ask/tools' @{ question = '법령 검색 도구로 �
 
 ## 골든 QA 평가 재현
 
-색인 동기화를 마친 CH4 실연동 터미널에서 별도 로컬 파일로 실행한다. 현재 문항은 정확한 조문 3개, 단일 근거 3개, 복수 근거 3개이며, 각 기준의 문구가 공식 조문과 해당 청크에 들어있는지 먼저 검증한다. 두 모드는 같은 질문의 벡터 검색을 공유한다. 답변 생성에는 해당 검색 모드의 상위 5개 본문만 전달하고 골든 정답은 RAGAS 채점 입력에 사용한다. [개인 법령 골든 QA](../data/law_golden_qa.json)
+새 체크아웃에서는 [개인 DB 및 모델 연동](#개인-db-및-모델-연동)의 잠금 설치·환경변수를 적용하고, 서버의 `POST /v1/laws/sync`로 색인을 준비한다. 처음에는 실측 파일이 없어 `source=saved`와 회귀 API가 `EVALUATION_EVIDENCE_REQUIRED`(409)를 반환한다. 색인 준비 뒤 CLI로 새 실측 파일을 만든다. 현재 문항은 정확한 조문 3개, 단일 근거 3개, 복수 근거 3개다. 답변 생성에는 각 검색 모드의 상위 5개 본문을 전달하고 골든 정답은 RAGAS 채점 입력에 사용한다. [개인 법령 골든 QA](../data/law_golden_qa.json)
 
 ```powershell
-uv run --no-sync python -B -X utf8 -m src.law_eval --execute --output evidence/law_eval_repro.json
-$env:CH4_EVAL_RESULT_PATH = (Resolve-Path evidence/law_eval_repro.json).Path
+$resultPath = "evidence/law_eval_repro_$(Get-Date -Format yyyyMMdd-HHmmss).json"
+uv run --no-sync python -B -X utf8 -m src.law_eval --execute --output $resultPath
+if (-not (Test-Path -LiteralPath $resultPath)) { throw '실측 파일 생성 실패' }
+$env:CH4_EVAL_RESULT_PATH = (Resolve-Path -LiteralPath $resultPath).Path
 ```
 
-결과 파일 경로를 지정한 터미널에서 [실연동 서버 명령](#개인-db-및-모델-연동)으로 실행한다. 아래 요청은 실제 요청 예시의 두 번째 터미널에서 보낸다.
+결과 경로를 지정한 터미널에서 [실연동 서버 명령](#개인-db-및-모델-연동)으로 서버를 실행한다. 이미 띄운 프로세스에는 다른 터미널의 환경변수가 반영되지 않는다. 아래 요청은 [두 번째 터미널의 요청 함수](#실제-요청-예시)로 보낸다.
 
 ```powershell
 Invoke-RestMethod "$base/v1/evaluations/dataset"
 foreach ($mode in 'vector_only', 'hybrid_rerank') {
     (Invoke-CH4Post '/v1/evaluations/run' @{mode=$mode; source='saved'; collect_only=$false}).data |
-        Select-Object cases, measured_counts, metrics, retrieval
+        Select-Object cases, measured_counts, metrics, retrieval, diagnostics
 }
 (Invoke-CH4Post '/v1/evaluations/regression' @{}).data |
     Select-Object paired_cases, improvement_delta, regression_passed
 ```
 
-`source=saved`는 법령 원본·청킹·골든 QA 지문, 모드, 모델, 실제 검색 청크를 일치시킨 저장 결과를 읽는다. `source=fresh`는 모델을 호출한다. 회귀 허용 하락 기본값은 0이다. 결측값은 `null`로 남기며 모든 문항의 네 지표가 없으면 전체 차이와 판정을 확정하지 않는다.
+`source=saved`는 새 실측 파일을 읽으며 모델을 다시 호출하지 않는다. 법령·청킹·골든 QA 지문, 모델 또는 실제 검색 청크가 다르면 `EVALUATION_EVIDENCE_MISMATCH`(409)를 반환한다. `source=fresh`는 모델을 호출한다. CLI 종료 코드 2는 지표가 일부 빠진 상태로 파일이 남았다는 뜻이다. 결측값은 `null`이고, 9쌍 모두에 네 지표가 있어야 전체 차이와 기본 허용 하락 0의 회귀 판정을 확정한다.
 
 ## 공식 법령 스냅샷
 

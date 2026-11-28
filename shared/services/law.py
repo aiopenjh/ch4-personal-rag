@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+from math import isfinite
 from pathlib import Path
 import re
 from threading import Lock
@@ -21,6 +22,8 @@ from shared.models import (ActivityMatch, ActivityRanking, AnswerPlan, CitedAnsw
 DATA = Path(__file__).resolve().parents[2] / "data"
 TOP_K = 5
 BATCH_SIZE = 100
+COLLECTION_PREFIX = "ch4_housing_law_"
+EMBEDDING_INPUT_HASH = "embedding_input_sha256"
 NO_EVIDENCE = "수집한 주거 법령에서 질문의 근거를 확인할 수 없습니다."
 CONFIRM_SUBJECT = "말씀하신 대상이 전세나 월세 임대차계약인가요?"
 QUESTION_ROUTE_PROMPT = (
@@ -149,7 +152,7 @@ class LawIndex:
         model = runtime.config.embedding_model if runtime else "offline-hash"
         self.fingerprint = sha256(
             f"{corpus.manifest['sha256']}:{corpus.profile_sha256}:{model}".encode()).hexdigest()
-        self.collection = f"ch4_housing_law_{self.fingerprint[:16]}"
+        self.collection = f"{COLLECTION_PREFIX}{self.fingerprint[:16]}"
         self.store = get_vector_store(self.collection, runtime)
         self.lock = Lock()
         texts = [tokenize(self.docs[key].page_content) for key in self.ids]
@@ -179,22 +182,99 @@ class LawIndex:
             prefix = self.collection + ":"
             return {key.removeprefix(prefix) for (key,) in rows if key.startswith(prefix)}
 
-    def sync(self):
-        with self.lock:
+    def _sync_live(self):
+        config = self.runtime.config
+        profile = {"class": config.embedding_class, "model": config.embedding_model,
+                   "dimensions": self.runtime.dimensions}
+        with self.runtime.connect() as conn:
+            # PGVector commits each batch on a different connection. Keep the session lock across those commits.
+            conn.autocommit = True
+            conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (self.collection,))
+            registered, has_rows = conn.execute("""
+                SELECT c.cmetadata->'ch4_embedding_profile',
+                       EXISTS (SELECT 1 FROM langchain_pg_embedding e WHERE e.collection_id = c.uuid)
+                FROM langchain_pg_collection c WHERE c.name = %s
+                """, (self.collection,)).fetchone()
             existing = self._indexed()
             pending = [key for key in self.ids if key not in existing]
-            sizes = []
+            if registered != profile and (registered is not None or (has_rows and pending)):
+                raise SharedException("색인의 기존 임베딩 설정을 확인할 수 없습니다.", status_code=409,
+                                      error_code="LAW_EMBEDDING_PROFILE_MISMATCH")
+            if pending and registered is None:
+                # A complete legacy collection stays readable. Only an empty collection can gain provenance.
+                conn.execute("""
+                    UPDATE langchain_pg_collection
+                    SET cmetadata = COALESCE(NULLIF(cmetadata::jsonb, 'null'::jsonb), '{}'::jsonb) || %s::jsonb
+                    WHERE name = %s
+                    """, (json.dumps({"ch4_embedding_profile": profile, "fingerprint": self.fingerprint}),
+                          self.collection))
+
+            sizes, embedded_sizes = [], []
             for offset in range(0, len(pending), BATCH_SIZE):
                 keys = pending[offset:offset + BATCH_SIZE]
-                documents = [Document(id=f"{self.collection}:{key}", page_content=self.docs[key].page_content,
-                             metadata={**citation(self.docs[key]), "fingerprint": self.fingerprint}) for key in keys]
-                self.store.add_documents(documents, ids=[doc.id for doc in documents])
-                if not self.runtime:
-                    self.offline_ids.update(keys)
+                embedded = self._sync_live_batch(conn, keys, profile)
                 sizes.append(len(keys))
+                if embedded:
+                    embedded_sizes.append(embedded)
+            return sizes, embedded_sizes
+
+    def _sync_live_batch(self, conn, keys, profile):
+        texts = [self.docs[key].page_content for key in keys]
+        hashes = [sha256(text.encode()).hexdigest() for text in texts]
+        matches = conn.execute("""
+            SELECT DISTINCT ON (e.cmetadata->>'embedding_input_sha256', e.document)
+                   e.cmetadata->>'embedding_input_sha256', e.document, e.embedding::text
+            FROM langchain_pg_embedding e
+            JOIN langchain_pg_collection c ON c.uuid = e.collection_id
+            WHERE starts_with(c.name, %s)
+              AND c.name = %s || left(c.cmetadata->>'fingerprint', 16)
+              AND c.name <> %s
+              AND c.cmetadata::jsonb->'ch4_embedding_profile' = %s::jsonb
+              AND e.cmetadata->>'fingerprint' = c.cmetadata->>'fingerprint'
+              AND e.id = c.name || ':' || (e.cmetadata->>'chunk_id')
+              AND vector_dims(e.embedding) = %s
+              AND e.cmetadata->>'embedding_input_sha256' = ANY(%s)
+              AND e.document = ANY(%s)
+            ORDER BY e.cmetadata->>'embedding_input_sha256', e.document, c.name, e.id
+            """, (COLLECTION_PREFIX, COLLECTION_PREFIX, self.collection, json.dumps(profile),
+                  profile["dimensions"], hashes, texts))
+        reused = {(digest, text): json.loads(vector) for digest, text, vector in matches}
+        vectors = [reused.get((digest, text)) for digest, text in zip(hashes, texts, strict=True)]
+        missing = [i for i, vector in enumerate(vectors) if vector is None]
+        if missing:
+            fresh = self.runtime.embeddings.embed_documents([texts[i] for i in missing])
+            if len(fresh) != len(missing) or any(len(v) != profile["dimensions"] or not all(map(isfinite, v))
+                                                for v in fresh):
+                raise SharedException("색인 임베딩의 개수 또는 차원이 일치하지 않습니다.", status_code=502,
+                                      error_code="INVALID_LAW_INDEX_EMBEDDING")
+            for i, vector in zip(missing, fresh, strict=True):
+                vectors[i] = vector
+        self.store.add_embeddings(texts, vectors, ids=[f"{self.collection}:{key}" for key in keys],
+            metadatas=[{**citation(self.docs[key]), "fingerprint": self.fingerprint, EMBEDDING_INPUT_HASH: digest}
+                       for key, digest in zip(keys, hashes, strict=True)])
+        return len(missing)
+
+    def sync(self):
+        with self.lock:
+            if self.runtime:
+                sizes, embedded_sizes = self._sync_live()
+            else:
+                pending = [key for key in self.ids if key not in self.offline_ids]
+                sizes = []
+                for offset in range(0, len(pending), BATCH_SIZE):
+                    keys = pending[offset:offset + BATCH_SIZE]
+                    documents = [Document(id=f"{self.collection}:{key}", page_content=self.docs[key].page_content,
+                                 metadata={**citation(self.docs[key]), "fingerprint": self.fingerprint}) for key in keys]
+                    self.store.add_documents(documents, ids=[doc.id for doc in documents])
+                    self.offline_ids.update(keys)
+                    sizes.append(len(keys))
+                embedded_sizes = sizes
+        indexed, embedded = sum(sizes), sum(embedded_sizes)
         return {"statutes": len(self.names), "source_articles": len(self.corpus.articles),
-                "total_chunks": len(self.docs), "indexed_chunks": len(pending),
-                "skipped_chunks": len(self.docs) - len(pending), "batch_sizes": sizes,
+                "total_chunks": len(self.docs), "indexed_chunks": indexed,
+                "skipped_chunks": len(self.docs) - indexed, "batch_sizes": sizes,
+                "embedded_chunks": embedded, "reused_chunks": indexed - embedded,
+                "embedding_batch_sizes": embedded_sizes,
                 "collection": self.collection, "as_of": self.corpus.manifest["as_of"]}
 
     def require_index(self):
@@ -244,9 +324,12 @@ class LawIndex:
         for doc, score in hits:
             key = doc.metadata.get("chunk_id")
             canonical = self.docs.get(key)
+            stored = doc.metadata.copy()
+            input_hash = stored.pop(EMBEDDING_INPUT_HASH, None)
             if (canonical is None or doc.id != f"{self.collection}:{key}"
                     or doc.page_content != canonical.page_content
-                    or doc.metadata != {**citation(canonical), "fingerprint": self.fingerprint}
+                    or stored != {**citation(canonical), "fingerprint": self.fingerprint}
+                    or (EMBEDDING_INPUT_HASH in doc.metadata and input_hash != sha256(doc.page_content.encode()).hexdigest())
                     or (name and doc.metadata["law_name"] != name)):
                 raise SharedException("검색 근거가 공식 원문 스냅샷과 일치하지 않습니다.", status_code=503,
                                       error_code="LAW_SOURCE_MISMATCH")

@@ -10,8 +10,10 @@
 | --- | --- | --- |
 | 1. 공통 인프라 | `GET /health`, `GET /docs` | 초기화·표준 응답·입력 오류 422 · [HTTP 응답](docs/law-proof/01-api.png) |
 | 2. 문서 챗봇 | `POST /v1/chatbot/chunks/preview`, `POST /v1/chatbot/documents/index`, `POST /v1/chatbot/ask` | 청킹 미리보기·증분 적재·공식 출처와 근거 부족 · [답변](docs/law-proof/02-chatbot.png) · [적재](docs/law-proof/03-search.png) |
-| 3. 검색·질문 기록 추천 | `POST /v1/laws/search`, `POST /v1/laws/activity` | BM25+PGVector/RRF, 정확 조문 2/2 1위, 질문 기록에 맞는 조문과 근거 한 줄 · [HTTP 응답](docs/law-proof/03-search.png) |
+| 3. 검색·질문 기록 추천 | `POST /v1/laws/search`, `POST /v1/laws/activity` | 법령명·조번호 정확 검색 2/2 1위, BM25+PGVector/RRF·재정렬, 최근 질문에 맞는 조문과 근거 한 줄 · [HTTP 응답](docs/law-proof/03-search.png) |
 | 4. 골든 QA·회귀 | `GET /v1/evaluations/dataset`, `POST /v1/evaluations/run`, `POST /v1/evaluations/regression` | 골든 9문항·두 검색 모드·RAGAS 4지표 72/72, 저장 회귀 API HTTP 200 · [HTTP 응답](docs/law-proof/04-evaluation.png) |
+
+과제 3은 카탈로그 검색 대상과 활동 데이터를 각각 주거 법령 992조문·1,241청크와 최근 질문으로 대체했다. 상품 카탈로그 요구와는 범위가 다르며, 이 형태의 대체에 대한 튜터 승인은 확인되지 않았다.
 
 ## 빠른 실행
 
@@ -23,7 +25,7 @@ uv run --no-sync python -B -X utf8 -m src.law_eval
 uv run --no-sync python -B -m uvicorn src.main:app --host 127.0.0.1 --port 8520
 ```
 
-[로컬 채팅](http://127.0.0.1:8520/)에서 **오프라인 색인 준비 → 일반 모드 → 질문 보내기**를 선택하면 공식 조문을 검색 미리보기로 볼 수 있다. 실제 답변과 RAGAS에는 개인 PostgreSQL의 `vector` 확장과 모델 인증이 필요하다. [실연동 설정과 평가 재현](docs/law-runbook.md)
+[로컬 채팅](http://127.0.0.1:8520/)에서 **오프라인 색인 준비 → 일반 모드 → 질문 보내기**를 선택하면 공식 조문을 검색 미리보기로 볼 수 있다. 실제 답변과 RAGAS에는 개인 PostgreSQL의 `vector` 확장과 모델 인증이 필요하다. [실연동 설정과 새 평가 재현](docs/law-runbook.md) · [판본 간 증분 동기화](docs/law-runbook.md#판본-간-증분-동기화)
 
 ## 골든 QA 9문항
 
@@ -33,6 +35,8 @@ uv run --no-sync python -B -m uvicorn src.main:app --host 127.0.0.1 --port 8520
 | 하이브리드에 필수 항목·연결 조문 반영 | 정답 7/9 → 8/9, 필수 근거 전부 7/9 → 9/9. 충실도 1.0000 → 0.9259, 검색·생성 중앙값 4.39초 → 9.26초 |
 
 평가는 2026-11-28 수집판 기준이며 관련성·충실도와 필수 사실 정답은 각각 집계했다. [골든 질문](data/law_golden_qa.json) · [전체 지표와 문항별 실패](docs/law-evaluation.md) · [법령 판본](data/law_sources.json)
+
+증분 동기화 변경 후 골든 9문항을 다시 실측해 RAGAS 72/72와 저장 회귀 9쌍을 확인했다. [새 실측과 동기화 검증](docs/law-evaluation.md#증분-동기화-검증과-새-골든-평가)
 
 ## 질문 대상 확인
 
