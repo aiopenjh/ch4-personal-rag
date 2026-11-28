@@ -4,23 +4,23 @@ import hashlib
 import json
 import math
 import os
-import re
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from shared.services.recommend import weighted_rrf
+from shared.services.recommend import (CATALOG_TABLE as TABLE, catalog_tokens as tokens,
+                                       initialize_catalog as initialize, product_text, ranked_products,
+                                       sync_catalog)
 
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "data/korean_products.json"
 GOLD = ROOT / "data/catalog_golden_qa.json"
 BLOB = "539b5b58697c9ea7634a0291017bd65243e18599"
-TABLE = "ch4_personal_catalog_v1"
 MODES = ("vector_only", "hybrid_rerank")
 METRICS = ("context_precision", "context_recall", "faithfulness", "answer_relevancy")
 
 
-def read_inputs():
+def read_products():
     raw = CATALOG.read_bytes()
     if hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest() != BLOB:
         raise ValueError("Official catalog hash mismatch.")
@@ -28,6 +28,11 @@ def read_inputs():
     products = {row["product_id"]: row for row in rows}
     if len(rows) != 1000 or len(products) != 1000:
         raise ValueError("Expected 1000 unique official products.")
+    return products
+
+
+def read_inputs():
+    products = read_products()
     cases = json.loads(GOLD.read_text(encoding="utf-8"))
     if len({case["id"] for case in cases}) != len(cases) or {
         case["type"] for case in cases
@@ -48,15 +53,6 @@ def read_inputs():
     return products, cases
 
 
-def product_text(row):
-    return (f"{row['title']} | 모델: {row['model_code']} | 품목: {row['category']} | "
-            f"가격: {row['price']}원 | 사양: {row['specs']} | {row['description']}")
-
-
-def tokens(text):
-    return re.findall(r"[a-z0-9]+(?:[-/][a-z0-9]+)*|[가-힣]+", text.lower())
-
-
 def embed(client, model, inputs):
     result = client.embeddings.create(model=model, input=inputs, dimensions=1536)
     out = sorted(result.data, key=lambda row: row.index)
@@ -65,36 +61,8 @@ def embed(client, model, inputs):
     return [json.dumps(row.embedding, allow_nan=False) for row in out]
 
 
-def initialize(conn):
-    if conn.execute("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')").fetchone() != (True,):
-        raise RuntimeError("The designated personal DB requires an existing vector extension.")
-    conn.execute(f"""CREATE TABLE IF NOT EXISTS {TABLE} (
-        id text PRIMARY KEY, fingerprint text NOT NULL, metadata jsonb NOT NULL,
-        body text NOT NULL, embedding vector(1536) NOT NULL)""")
-    conn.commit()
-
-
 def sync(conn, client, model, products):
-    existing = dict(conn.execute(f"SELECT id, fingerprint FROM {TABLE}").fetchall())
-    pending = []
-    for key, product in products.items():
-        body = product_text(product)
-        metadata = json.dumps(product, ensure_ascii=False, sort_keys=True)
-        fingerprint = hashlib.sha256(f"{model}:{metadata}".encode()).hexdigest()
-        if existing.get(key) != fingerprint:
-            pending.append((key, fingerprint, metadata, body))
-    sizes = []
-    for offset in range(0, len(pending), 100):
-        batch = pending[offset:offset + 100]
-        vectors = embed(client, model, [row[3] for row in batch])
-        with conn.cursor() as cursor:
-            cursor.executemany(f"""INSERT INTO {TABLE} VALUES (%s,%s,%s::jsonb,%s,%s::vector)
-                ON CONFLICT (id) DO UPDATE SET fingerprint=excluded.fingerprint,
-                metadata=excluded.metadata, body=excluded.body, embedding=excluded.embedding""",
-                [(*row, vector) for row, vector in zip(batch, vectors, strict=True)])
-        conn.commit()
-        sizes.append(len(batch))
-    return {"indexed": len(pending), "skipped": len(products) - len(pending), "batches": sizes}
+    return sync_catalog(conn, lambda texts: embed(client, model, texts), model, products)
 
 
 def json_completion(client, model, instructions, payload):
@@ -126,14 +94,7 @@ def answer(client, model, question, ranked, bodies):
 
 
 def retrieve(conn, vector, question, ids, texts, bm25, top_k=5):
-    dense = [row[0] for row in conn.execute(
-        f"SELECT id FROM {TABLE} WHERE id = ANY(%s) ORDER BY embedding <=> %s::vector, id LIMIT 20",
-        (ids, vector)).fetchall()]
-    qt = tokens(question)
-    scores = bm25.get_scores(qt)
-    matches = [i for i, doc in enumerate(texts) if set(qt).intersection(doc)]
-    lexical = sorted(matches, key=lambda i: (-scores[i], ids[i]))[:20]
-    candidates = weighted_rrf([[ids[i] for i in lexical], dense], weights=(0.55, 0.45))
+    dense, candidates = ranked_products(conn, vector, question, ids, texts, bm25)
     return dense[:top_k], candidates[:10]
 
 

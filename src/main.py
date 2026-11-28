@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from fastapi import FastAPI
 
 from shared.core.config import LiveSettings, settings
+from shared.core.exceptions import SharedException
 from shared.core.exception_handlers import register_exception_handlers
 from shared.core.logger import configure_logging, get_logger
 from shared.core.schemas import APIResponse
@@ -17,8 +18,9 @@ from shared.models import (AskRequest, CatalogRequest, EvaluationRequest, IndexR
                            SearchRequest, UserActivityLog)
 from shared.services.chatbot import PgPolicyIndex, PolicyIndex, preview
 from shared.services.evaluation import collect, regression
-from shared.services.recommend import Catalog
+from shared.services.recommend import Catalog, PgCatalog
 from shared.services.samples import prepare_samples
+from src.catalog_eval import read_products
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -43,7 +45,7 @@ def create_app(data_dir: Path | None = None):
         prepare_samples(data_dir)
         app.state.services = SimpleNamespace(
             policies=PgPolicyIndex(runtime) if runtime else PolicyIndex(get_vector_store(settings.chatbot_collection)),
-            catalog=Catalog(get_vector_store(settings.recommend_collection)))
+            catalog=PgCatalog(runtime, read_products()) if runtime else Catalog(get_vector_store(settings.recommend_collection)))
         app.state.data_dir = data_dir
         app.state.runtime = runtime
         logger.info("lifespan ready execution=%s backend=%s embeddings_ready=%s chat_ready=%s", execution,
@@ -86,6 +88,11 @@ def create_app(data_dir: Path | None = None):
 
     @app.post("/v1/recommend/catalog/sync")
     def catalog_sync(request: CatalogRequest) -> APIResponse[dict]:
+        if app.state.runtime:
+            if request.items is not None:
+                raise SharedException("실연동 색인은 저장소에 고정된 공식 상품만 받습니다.",
+                                      error_code="OFFICIAL_CATALOG_ONLY")
+            return ok(app.state.services.catalog.sync(), live=True)
         items = request.items
         if items is None:
             items = [KoreanProductMetadata.model_validate(row) for row in read_sample("offline_catalog.json")]
@@ -95,11 +102,14 @@ def create_app(data_dir: Path | None = None):
     def hybrid(request: SearchRequest) -> APIResponse[dict]:
         items = app.state.services.catalog.search(request.query, category=request.category,
                                                   budget=request.max_budget, k=request.top_k)
+        if app.state.runtime:
+            return ok({"items": [dict(item.model_dump(), rank=i) for i, item in enumerate(items, 1)],
+                       "embedding": "semantic"}, live=True)
         return ok({"items": [item.model_dump() for item in items], "embedding": "offline_hash_128"})
 
     @app.post("/v1/recommend/personalized")
     def personalized(request: UserActivityLog) -> APIResponse[dict]:
-        return ok(app.state.services.catalog.personalized(request))
+        return ok(app.state.services.catalog.personalized(request), live=app.state.runtime is not None)
 
     @app.get("/v1/evaluations/dataset")
     def dataset() -> APIResponse[dict]:

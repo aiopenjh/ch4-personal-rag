@@ -10,7 +10,7 @@ CH4의 공통 API, 문서 챗봇, 상품 추천, RAG 평가를 하나의 개인 
 | --- | --- | --- | --- |
 | 1. FastAPI 공통 인프라 | `lifespan`, `APIResponse`, 표준 400·422·500 응답, 공통 모델·DB 인터페이스 | 별도 실연동으로 PGVector·채팅·임베딩 시작 확인, Swagger·표준 422 실제 HTTP 확인 | 제출용 화면 캡처 |
 | 2. 문서 챗봇 | 청킹 비교, 전용 PGVector의 해시 기반 증분 적재, 부서·유사도 필터, 구조화 인용 | 가상 규정으로 실제 HTTP 적재·스킵·이전 청크 제거·부서 격리·인용 확인 | 제출용 화면 캡처 |
-| 3. 활동로그 상품 추천 | 모델코드 토큰화, BM25·벡터의 RRF 결합, 활동로그의 키워드·시맨틱 질의와 규칙 기반 추천 예제 | 평가 CLI가 공식 상품 1,000건의 PGVector 색인, BM25 검색과 LLM 재정렬을 사용 | 공식 카탈로그 동기화·모델코드 1위 검색·활동로그 기반 개인화 추천을 실제 HTTP로 검증하고 증빙 |
+| 3. 활동로그 상품 추천 | 공식 카탈로그 배치·증분 적재, 모델코드·RRF 검색, 활동로그 이원 질의와 구조화 재정렬 | 실제 HTTP로 1,000건 적재·재호출 1,000건 스킵, 정확 모델 1위, 활동로그 추천 조건 확인 | 제출용 화면 캡처 또는 영상 |
 | 4. RAGAS 평가·회귀 | 골든 QA 9문항, 동일 문항의 두 모드 상위 5개·답변 수집, 지표별 실패 진단과 회귀 판정 | CLI에서 RAGAS 4지표 72개, 결측 0건, 평균 지표 기준 회귀 통과 | `/v1/evaluations/dataset`, `/run`, `/regression`의 실제 데이터·평가기 연결과 실행 캡처 |
 
 위 표는 현재 상태다. 기존 문서는 오프라인 준비 시점의 결정과 검증 기록을 보존한다. 제출용 README 캡처·시연 영상, 재현 환경 점검, 이해도 검토는 남아 있다.
@@ -69,6 +69,21 @@ Invoke-RestMethod -Method Post "$base/v1/chatbot/ask" -ContentType 'application/
 ```
 
 빈 검증 문서 ID에서 첫 적재 1개, 두 번째 스킵 1개, 실제 답변의 청크 인용 1개를 확인했다. 임계치 1.0에서는 출처가 비었다. 문서의 내용과 부서를 바꾸면 이전 청크 1개가 제거되고 이전 부서에는 출처가 반환되지 않는다. 애플리케이션 재시작 후 변경된 문서를 다시 보내도 스킵되는 것을 확인했다.
+
+#### 공식 상품 검색과 추천 확인
+
+```powershell
+$base = 'http://127.0.0.1:8520'
+$sync = "$base/v1/recommend/catalog/sync"
+Invoke-RestMethod -Method Post $sync -ContentType 'application/json' -Body '{}'
+Invoke-RestMethod -Method Post $sync -ContentType 'application/json' -Body '{}'
+Invoke-RestMethod -Method Post "$base/v1/recommend/search/hybrid" -ContentType 'application/json' -Body '{"query":"17Z90S-KR0001","top_k":3}'
+$product = Get-Content data/korean_products.json -Raw | ConvertFrom-Json | Where-Object model_code -eq '17Z90S-KR0009'
+$activity = @{question='램 32GB인 17Z90S-KR0009가 우선입니다. 조건에 맞는 모델을 골라 주세요.'; recent_searches=@('17Z90S 노트북 32GB'); clicked_product_ids=@($product.product_id); budget=1800000; category=$product.category}
+Invoke-RestMethod -Method Post "$base/v1/recommend/personalized" -ContentType 'application/json; charset=utf-8' -Body ($activity | ConvertTo-Json -Depth 4)
+```
+
+빈 검증 스키마에서 공식 1,000건을 100개씩 10배치로 적재했고, 두 번째 호출은 1,000건을 스킵했다. 기존 색인이 있는 환경에서는 첫 호출부터 스킵될 수 있다. 정확 모델코드 검색에서 `17Z90S-KR0001`이 1위였고, 합성 활동로그 추천에서 `17Z90S-KR0009`가 1위였다. 추천 응답의 두 검색 질의, 32GB 사양, 클릭 근거와 예산 필터를 확인했다.
 
 ## 공식 상품 골든 QA 재현
 
