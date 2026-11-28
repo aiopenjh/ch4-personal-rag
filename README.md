@@ -11,9 +11,9 @@ CH4의 공통 API, 문서 챗봇, 상품 추천, RAG 평가를 하나의 개인 
 | 1. FastAPI 공통 | 수업 `chapter02/shared/core`와 `src/main.py` 흐름을 따라 `uv` 잠금, 공통 팩토리, 로거, `lifespan`으로 샘플과 두 컬렉션을 준비한다. 실연동 저장소는 LangChain `PGVector`의 JSONB·코사인이다. | `/health`, Swagger 200. 업무 오류 400, 필드별 422, 제어된 서비스 예외 500을 공통 응답으로 확인했다. | 모델을 환경에서 교체할 수 있다. 발제 지정 채팅 모델·추론 설정은 접근 권한으로 실연동 미확인이다. |
 | 2. 문서 챗봇 | 계층 구분자로 두 크기를 비교한다. `PolicyMetadata`, SHA-256과 기존 해시를 대조해 증분 적재한다. 부서 JSONB 사전 필터와 코사인 유사도 임계치 적용 후 답변의 인용 번호를 검색 청크에 연결한다. | 프리뷰 small 12 / large 6. 신규 1 → 동일 스킵 1 → 변경 신규 1·삭제 1 → 재시작 후 스킵 1. 원문 청크 인용, 다른 부서·높은 임계치의 빈 출처를 확인했다. | 트랜잭션으로 변경·삭제를 함께 반영한다. 인용 범위는 검증하며, 모든 답변 주장의 의미상 일치까지 보장하는 별도 판정은 없다. |
 | 3. 활동로그 상품 추천 | 공식 `korean_products` 1,000건을 100건씩 동기화한다. 모델코드 원형·부분 토큰, BM25·PGVector 가중 RRF, 예산·카테고리 사전 필터, 활동별 키워드·시맨틱 질의와 재정렬을 구현했다. | 1,000건 적재 → 1,000건 스킵. 정확 코드와 부분 코드+필터에서 `17Z90S-KR0001` 1위. 같은 질문에 다른 활동로그를 넣어 16GB·32GB의 서로 다른 1위, 한 줄 사양과 사유를 확인했다. | 두 합성 활동 사례를 확인했다. 파생 모델 전반의 순위 안정성은 미검증이다. |
-| 4. RAGAS·회귀 | 골든 QA 3유형, 실제 검색·생성 2모드, Dataset 및 LangChain 평가 래퍼, 4지표, 실패 진단과 짝지은 회귀를 구현했다. | 새 LangChain 경로의 `CAT-01`에서 모드별 4/4 지표를 측정했다. 기존 자체 SQL의 9문항 72개 점수와 회귀는 `saved` HTTP로 다시 확인했다. | 현재 LangChain 경로 전체 9문항은 미실행이다. 별도 평가 호환 어댑터는 현재 경로에 필요하지 않아 추가하지 않았다. |
+| 4. RAGAS·회귀 | 골든 QA 3유형, 실제 검색·생성 2모드, Dataset 및 LangChain 평가 래퍼, 4지표, 실패 진단과 짝지은 회귀를 구현했다. | 현재 LangChain 경로에서 9문항·2모드·4지표 총 72개를 측정했다. 동일 파일로 `dataset`, 두 `run`, `regression`의 실제 HTTP 200을 확인했다. | 재정렬의 평균 충실도 하락으로 회귀 판정은 `false`였다. |
 
-실연동에는 발제의 API 경로를 그대로 사용한다. 오프라인 모드는 키 없이 API를 확인하는 용도로 제공한다. 화면 캡처·시연 영상과 실제 제출은 남아 있다.
+실연동에는 발제의 API 경로를 그대로 사용한다. 오프라인 모드는 키 없이 API를 확인하는 용도로 제공한다. 과제별 실행 화면과 시연 자료는 [HTTP 증빙](#실제-http-증빙)에 있다.
 
 ## 사전 요구사항
 
@@ -58,7 +58,7 @@ CH4 전용 DB를 실행하고 `vector` 확장을 준비한다. `uv sync --locked
 위 값을 같은 터미널에 설정하고 오프라인 실행과 같은 `uvicorn` 명령으로 시작한다. 시작 시 DB와 `vector` 확장을 확인한 뒤, 학습용 짧은 문구로 채팅·임베딩을 각각 1회 확인한다. 검증한 HTTP 결과는 `/health` 200 (`backend=langchain_pgvector`, `embedding_dimensions=1536`), `/docs` 200, OpenAPI의 과제 경로 9개, 빈 질문의 표준 422다.
 
 
-수업 기본 구조와의 차이는 모델 선택과 저장 쓰기 방식이다. 발제 지정 채팅 조합은 이 검증 환경에서 HTTP 403을 반환했다. 실제 응답은 접근 가능한 기존 모델로 확인했다. 벡터 검색은 LangChain PGVector를 사용하고, 문서의 기존 해시 조회와 새 청크 반영·삭제만 동일 컬렉션에 한 트랜잭션으로 처리한다. 상품은 공식 카탈로그에서 `KoreanProductMetadata`를 구성해 JSONB에 저장한다. 표준 키의 실제 저장은 공식 상품 1건으로 확인했다.
+수업 기본 구조와의 차이는 모델 선택과 저장 쓰기 방식이다. 발제 지정 `gpt-5-mini`와 `reasoning_effort=low`는 기존 검증에서 HTTP 403을 반환했다. 전체 재측정은 지정 모델 재시도 없이 기존 대체 모델 `gpt-6-luna`로 진행했다. 벡터 검색은 LangChain PGVector를 사용하고, 문서의 기존 해시 조회와 새 청크 반영·삭제만 동일 컬렉션에 한 트랜잭션으로 처리한다. 상품은 공식 카탈로그에서 `KoreanProductMetadata`를 구성해 JSONB에 저장한다. 표준 키의 실제 저장은 공식 상품 1건으로 확인했다.
 
 #### 문서 챗봇 확인
 
@@ -91,40 +91,60 @@ Invoke-RestMethod -Method Post "$base/v1/recommend/personalized" -ContentType 'a
 
 #### 평가와 회귀 API 확인
 
-실연동 서버에서 `/dataset`은 공식 상품에 근거한 골든 QA를 반환한다. `/run`의 `saved`는 로컬 전체 실측 파일의 카탈로그·골든 ID·검색 근거·지표를 대조해 재사용한다. `/regression`도 이 파일에서 두 모드의 차이를 다시 계산한다. 기본 파일은 `evidence/catalog_eval_live.json`이다. 다른 전체 결과를 쓰려면 서버의 `CH4_EVAL_RESULT_PATH`에 로컬 경로를 지정한다. 파일이 없거나 예비 파일만 있으면 409로 안내한다.
+실연동 서버에서 `/dataset`은 공식 상품에 근거한 골든 QA를 반환한다. `/run`의 `saved`는 로컬 전체 실측 파일의 카탈로그·골든 ID·검색 근거·지표를 대조해 재사용한다. `/regression`도 같은 파일에서 두 모드의 차이를 다시 계산한다. 새 LangChain 평가를 재현한 뒤 **서버 시작 전에** 아래와 같이 실측 파일을 지정한다. 기본 파일 `evidence/catalog_eval_live.json`은 과거 자체 SQL 실행에 사용했다. 파일이 없거나 예비 파일만 있으면 409로 안내한다.
+
+```powershell
+$env:CH4_EVAL_RESULT_PATH = (Resolve-Path 'evidence/catalog_eval_langchain_repro.json').Path
+uv run --no-sync python -B -m uvicorn src.main:app --host 127.0.0.1 --port 8520
+```
 
 ```powershell
 $base = 'http://127.0.0.1:8520/v1/evaluations'
 (Invoke-RestMethod "$base/dataset").data.dataset.Count
-$run = Invoke-RestMethod -Method Post "$base/run" -ContentType 'application/json' -Body '{"mode":"vector_only","source":"saved","collect_only":false}'
-$run.data | Select-Object source, evaluation_status, cases, metrics, diagnostics
+foreach ($mode in 'vector_only', 'hybrid_rerank') {
+    $body = @{ mode = $mode; source = 'saved'; collect_only = $false } | ConvertTo-Json
+    (Invoke-RestMethod -Method Post "$base/run" -ContentType 'application/json' -Body $body).data | Select-Object mode, source, cases, measured_counts, metrics, diagnostics
+}
 (Invoke-RestMethod -Method Post "$base/regression" -ContentType 'application/json' -Body '{}').data | Select-Object provenance, paired_cases, improvement_delta, regression_passed
 ```
 
 새 모델 측정은 `source="fresh"`, `collect_only=false`로 요청한다. 먼저 공식 카탈로그 동기화를 마친다. 예를 들어 `{"mode":"hybrid_rerank","source":"fresh","collect_only":false,"question_ids":["CAT-01"]}`을 `/run`에 보내면 지정한 한 문항을 검색·생성·채점한다. `question_ids`를 생략하면 9문항을 처리한다. 새 API 결과는 저장된 전체 실측을 덮어쓰지 않는다.
 
-`/dataset`은 9문항, 두 `saved` 응답은 기존 자체 SQL 실행의 지표 72개를 반환했다. 벡터 단독의 `RETRIEVAL_FAILURE`는 5문항이었다. `/regression`은 9쌍과 `regression_passed=true`를 반환했다. 과거 검증에서 1문항 예비 파일은 409로 거절했다. 이번 LangChain 경로의 `fresh`는 같은 `CAT-01`을 양쪽에서 모드별 4/4 지표로 측정했다.
+`/dataset`은 3유형 9문항을 반환했다. 두 `saved` 응답의 72개 지표와 `/regression`의 9쌍·차이·회귀 판정은 새 LangChain 전체 실측 파일과 일치했다. 이전의 `CAT-01` 한 문항 `fresh` 실행은 예비 검증으로 보존했다.
 
-### 실제 HTTP 결과 발췌
+### 실제 HTTP 증빙
 
-2026-11-28에 Uvicorn을 띄우고 실제 localhost HTTP 응답에서 확인한 항목이다. `saved`는 저장된 실측 재사용, `fresh`는 이 연결로 새로 측정한 결과다.
+Uvicorn에서 받은 localhost HTTP 응답과 시작 이벤트 중 검증에 필요한 필드만 화면에 옮겼다. 문서·추천 화면은 앞서 확인한 LangChain 실행을, 평가 화면은 아래 새 전체 측정을 사용한다.
 
-```text
-GET  /health                              200 backend=langchain_pgvector dimensions=1536
-GET  /docs                                200 Swagger UI HTML
-POST /v1/chatbot/ask                      422 REQUEST_VALIDATION_ERROR field=question
-POST /v1/chatbot/ask                      500 INTERNAL_SERVER_ERROR (제어된 서비스 예외)
-POST /v1/chatbot/chunks/preview           200 small.count=12 large.count=6
-POST /v1/chatbot/documents/index          200 indexed=1 → skipped=1 → indexed=1/deleted=1
-POST /v1/chatbot/ask                      200 answered sources=1 / 부서 불일치 insufficient_evidence sources=0
-POST /v1/recommend/catalog/sync           200 indexed=1,000 [100×10] → skipped=1,000
-POST /v1/recommend/search/hybrid         200 17Z90S-KR0001 rank=1
-POST /v1/recommend/personalized          200 16GB: 17Z90S-KR0001 / 32GB: 17Z90S-KR0009
-GET  /v1/evaluations/dataset              200 cases=9 types=3
-POST /v1/evaluations/run                  200 saved vector_only cases=9 RETRIEVAL_FAILURE=5
-POST /v1/evaluations/run                  200 fresh CAT-01 vector_only=4/4 hybrid_rerank=4/4
-POST /v1/evaluations/regression           200 saved paired_cases=9 regression_passed=true
-```
+<details>
+<summary>1. 서버 시작·Swagger·필드별 422</summary>
+
+![서버 초기화, Swagger 200, APIResponse 422](docs/ch4-proof/01-api.png)
+
+</details>
+
+<details>
+<summary>2. 청킹 미리보기·증분 적재·답변과 출처</summary>
+
+![청킹, 적재 및 스킵, 실제 청크 인용과 근거 부족](docs/ch4-proof/02-chatbot.png)
+
+</details>
+
+<details>
+<summary>3. 상품 1,000건 적재·정확 모델 1위·활동로그 추천</summary>
+
+![동기화, 모델코드 검색 및 활동로그별 추천](docs/ch4-proof/03-recommendation.png)
+
+</details>
+
+<details>
+<summary>4. 골든 QA·RAGAS 4지표·회귀 판정</summary>
+
+![현재 전체 LangChain 평가와 회귀 API 응답](docs/ch4-proof/04-evaluation.png)
+
+</details>
+
+[32초 시연 자료](docs/ch4-proof/api-demo.mp4)는 위의 실제 HTTP 결과 화면을 과제 순서로 보여 주는 재생본이다.
 
 
 ## 공식 상품 골든 QA 재현
@@ -145,7 +165,7 @@ $env:CH4_DATABASE_URL = Read-Host -MaskInput 'CH4 전용 PostgreSQL 접속 URL'
 try {
     # 전체 평가에 앞서 별도 스모크가 필요한 경우에만 실행
     # uv run --no-sync python -B -X utf8 -m src.catalog_eval --execute --limit 1 --output evidence/catalog_eval_smoke_repro.json
-    uv run --no-sync python -B -X utf8 -m src.catalog_eval --execute --output evidence/catalog_eval_repro.json
+    uv run --no-sync python -B -X utf8 -m src.catalog_eval --execute --output evidence/catalog_eval_langchain_repro.json
 } finally {
     Remove-Item Env:CH4_DATABASE_URL -ErrorAction SilentlyContinue
 }
@@ -155,7 +175,24 @@ CLI는 처음 적재할 때 상품을 최대 100건씩 처리하고, 동일한 �
 
 ## 실측 결과
 
-2026-11-28 자체 SQL PGVector 경로에서 실행한 전체 실측값이다. 현재 LangChain PGVector 경로에서는 전체를 재측정하지 않았다. **9문항 × 2모드 × 4지표 = 72개**, 결측 0건이다. 두 모드에서 네 지표를 모두 측정한 동일 문항의 평균을 비교한다. 결측은 JSON에서 `null`, 표에서 빈 칸으로 표시하며 전체 문항이 완결되지 않으면 최종 차이와 회귀 판정을 비운다.
+### 현재 LangChain PGVector · 골든 9문항
+
+2026-11-28에 공식 상품 색인 1,000건을 재사용해 같은 골든 9문항을 두 모드로 새로 검색·생성·채점했다. RAGAS 0.4.4 결과는 **9문항 × 2모드 × 4지표 = 72개**이며 결측과 실행 오류는 각각 0건이다. 차이는 하이브리드 재정렬 평균에서 벡터 단독 평균을 뺀 값이다.
+
+| 지표 | `vector_only` | `hybrid_rerank` | API 차이 |
+| --- | ---: | ---: | ---: |
+| 맥락 정밀도 | 0.4759 | 0.8863 | +0.41033951 |
+| 맥락 재현율 | 0.6111 | 0.9444 | +0.33333333 |
+| 답변 충실도 | 1.0000 | 0.8944 | -0.10555556 |
+| 답변 관련성 | 0.3229 | 0.6575 | +0.33458181 |
+
+- **검색** · 상위 5개에서 필수 상품을 모두 찾은 문항은 **4/9 → 8/9**, 상품 단위는 **7/12 → 11/12**였다. RAGAS 맥락 재현율이 0.7 미만인 `RETRIEVAL_FAILURE`는 **5/9 → 1/9**였다. 재정렬 후에도 `CAT-08`의 두 번째 모델이 상위 5개에 없어 가격·램 비교가 미완성으로 남았다.
+- **회귀** · `regression_passed=false`였다(허용 하락 0). 충실도가 내려간 문항은 `CAT-06/07/08`이다. `CAT-06`은 대상 사양에 98W와 60Hz가 있지만 답변의 ‘최대’ 한정과 문맥에 섞인 100W 설명이 확인됐다. `CAT-07/08`의 답변에 적힌 주요 수치는 주입 문맥과 일치했고, 해당 충실도 감점의 세부 근거는 저장 점수에서 확인되지 않았다. `CAT-02`는 맥락 정밀도, `CAT-04`는 답변 관련성도 개별 하락했다.
+- **파일** · 새 측정은 로컬 `evidence/catalog_eval_langchain_live.json`에 보존했다. 실제 localhost의 `dataset`, 두 `run`, `regression`이 이 결과와 일치했다. [평가 응답 화면](docs/ch4-proof/04-evaluation.png)
+
+### 이전 자체 SQL PGVector · 골든 9문항 보존
+
+같은 날 자체 SQL PGVector 경로에서 실행한 별도 결과다. **9문항 × 2모드 × 4지표 = 72개**, 결측 0건이다. 두 모드에서 네 지표를 모두 측정한 동일 문항의 평균을 비교한다. 결측은 JSON에서 `null`, 표에서 빈 칸으로 표시하며 전체 문항이 완결되지 않으면 최종 차이와 회귀 판정을 비운다.
 
 | RAGAS 0.4.4 지표 · 9문항 평균 | `vector_only` | `hybrid_rerank` | 차이 |
 | --- | ---: | ---: | ---: |
