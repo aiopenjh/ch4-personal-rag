@@ -1,5 +1,7 @@
-"""교안의 추상 반환형을 유지하는 오프라인 팩토리. PGVector/LLM 실연결은 미구현."""
+"""Provider-neutral chat, embeddings and CH4 database factories."""
+from dataclasses import dataclass
 import hashlib
+from importlib import import_module
 import math
 import re
 from typing import Any, Protocol
@@ -10,6 +12,7 @@ from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.vectorstores import InMemoryVectorStore, VectorStore
 
 from shared.core.exceptions import SharedException
+from shared.core.config import LiveSettings, personal_database_url
 
 
 def tokenize(text: str) -> list[str]:
@@ -40,12 +43,26 @@ class OfflineEmbeddings(Embeddings):
         return [self._embed(text) for text in texts]
 
 
-def get_llm() -> BaseChatModel:
-    return FakeListChatModel(responses=["오프라인 모델 대역입니다."])
+def _load_model(path, model, contract):
+    module, separator, name = path.partition(":")
+    if not separator or not module or not name:
+        raise ValueError("모델 클래스는 package.module:Class 형식이어야 합니다.")
+    instance = getattr(import_module(module), name)(model=model)
+    if not isinstance(instance, contract):
+        raise TypeError("모델이 필요한 LangChain 인터페이스를 구현하지 않습니다.")
+    return instance
 
 
-def get_embeddings() -> Embeddings:
-    return OfflineEmbeddings()
+def get_llm(config: LiveSettings | None = None) -> BaseChatModel:
+    if config is None:
+        return FakeListChatModel(responses=["오프라인 모델 대역입니다."])
+    return _load_model(config.chat_class, config.chat_model, BaseChatModel)
+
+
+def get_embeddings(config: LiveSettings | None = None) -> Embeddings:
+    if config is None:
+        return OfflineEmbeddings()
+    return _load_model(config.embedding_class, config.embedding_model, Embeddings)
 
 
 def get_vector_store(collection_name: str) -> VectorStore:
@@ -59,6 +76,35 @@ class DBConnection(Protocol):
     def close(self) -> None: ...
 
 
-def get_raw_db_connection() -> DBConnection:
-    raise SharedException("실제 DB 연결은 이번 오프라인 준비 범위에 포함되지 않습니다.",
-                          status_code=503, error_code="EXTERNAL_EXECUTION_DISABLED")
+def get_raw_db_connection(config: LiveSettings | None = None) -> DBConnection:
+    if config is None:
+        raise SharedException("오프라인 모드에서 DB를 이용할 수 없습니다.",
+                              status_code=503, error_code="EXTERNAL_EXECUTION_DISABLED")
+    from psycopg import connect
+
+    return connect(personal_database_url(config.database_url), connect_timeout=5)
+
+
+@dataclass(frozen=True)
+class LiveRuntime:
+    config: LiveSettings
+    chat: BaseChatModel
+    embeddings: Embeddings
+    dimensions: int
+
+    def connect(self):
+        return get_raw_db_connection(self.config)
+
+
+def initialize_runtime(config: LiveSettings) -> LiveRuntime:
+    with get_raw_db_connection(config) as conn:
+        if conn.execute("SELECT current_database(), EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')").fetchone() != ("ch4_personal", True):
+            raise ValueError("CH4 전용 DB의 vector 확장이 필요합니다.")
+    chat = get_llm(config)
+    embeddings = get_embeddings(config)
+    vector = embeddings.embed_query("CH4 학습용 임베딩 연결 확인")
+    if len(vector) != 1536 or not all(math.isfinite(value) for value in vector):
+        raise ValueError("상품 색인과 호환되는 유한한 1536차원 벡터가 필요합니다.")
+    if not chat.invoke("CH4 학습용 연결 확인입니다. OK만 출력하세요.").content:
+        raise ValueError("채팅 모델 연결 확인에 실패했습니다.")
+    return LiveRuntime(config, chat, embeddings, len(vector))

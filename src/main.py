@@ -1,16 +1,17 @@
-"""CH4 개인 준비본. 기본·유일 실행은 오프라인이며 실제 키/DB/LLM을 읽거나 호출하지 않는다."""
+"""CH4 app with an offline default and an opt-in personal runtime."""
 from contextlib import asynccontextmanager
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi import FastAPI
 
-from shared.core.config import settings
+from shared.core.config import LiveSettings, settings
 from shared.core.exception_handlers import register_exception_handlers
 from shared.core.logger import configure_logging, get_logger
 from shared.core.schemas import APIResponse
-from shared.core.vector_store import get_vector_store
+from shared.core.vector_store import get_vector_store, initialize_runtime
 from shared.models import (AskRequest, CatalogRequest, EvaluationRequest, IndexRequest,
                            KoreanProductMetadata, PolicyDocument, PreviewRequest, RegressionRequest,
                            SearchRequest, UserActivityLog)
@@ -29,18 +30,30 @@ def create_app(data_dir: Path | None = None):
     async def lifespan(app):
         configure_logging()
         logger = get_logger("ch4.personal")
+        execution = os.getenv("CH4_EXECUTION", settings.execution)
+        if execution not in {settings.execution, "live"}:
+            raise RuntimeError("CH4_EXECUTION은 offline_synthetic 또는 live여야 합니다.")
+        runtime = None
+        if execution == "live":
+            try:
+                runtime = initialize_runtime(LiveSettings.from_env())
+            except Exception as exc:
+                logger.error("lifespan startup_failed component=personal_runtime type=%s", type(exc).__name__)
+                raise RuntimeError("CH4 전용 DB 및 로컬 모델 설정 초기화에 실패했습니다.") from None
         prepare_samples(data_dir)
         app.state.services = SimpleNamespace(
             policies=PolicyIndex(get_vector_store(settings.chatbot_collection)),
             catalog=Catalog(get_vector_store(settings.recommend_collection)))
         app.state.data_dir = data_dir
-        logger.info("lifespan ready execution=offline_synthetic samples=3 collections=in_memory PGVector_initialized=false")
+        app.state.runtime = runtime
+        logger.info("lifespan ready execution=%s backend=%s embeddings_ready=%s chat_ready=%s", execution,
+                    "pgvector" if runtime else "in_memory", bool(runtime), bool(runtime))
         try:
             yield
         finally:
-            logger.info("lifespan shutdown execution=offline_synthetic")
+            logger.info("lifespan shutdown execution=%s", execution)
 
-    app = FastAPI(title="CH4 개인 주거 RAG — 오프라인 준비본", lifespan=lifespan)
+    app = FastAPI(title="CH4 개인 RAG", lifespan=lifespan)
     register_exception_handlers(app)
 
     def ok(data):
@@ -51,6 +64,9 @@ def create_app(data_dir: Path | None = None):
 
     @app.get("/health")
     def health() -> APIResponse[dict]:
+        if app.state.runtime:
+            return APIResponse.ok({"execution": "live", "ready": True, "backend": "pgvector",
+                                   "external_calls_enabled": True, "embedding_dimensions": app.state.runtime.dimensions})
         return ok({"ready": True, "backend": "in_memory", "external_calls_enabled": False})
 
     @app.post("/v1/chatbot/chunks/preview")

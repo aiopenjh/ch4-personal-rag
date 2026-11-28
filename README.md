@@ -1,6 +1,6 @@
 # CH4 개인 과제 · 주거 RAG와 상품 검색 평가
 
-CH4의 공통 API, 문서 챗봇, 상품 추천, RAG 평가를 하나의 개인 작업본에서 검증한다. **FastAPI는 가상 주거 자료로 요청·응답을 확인하는 오프라인 앱**이다. **공식 상품 1,000건의 검색과 RAGAS 실측은 별도 CLI**에서 실행한다. 골든 QA 9문항을 두 검색 방식으로 비교했고, 실제 평가를 HTTP API에 연결하는 작업은 남아 있다. [공식 CH4 안내](https://app.notion.com/p/466578ecea3183a9a4ed01401f4b237d) · [상세 발제](https://app.notion.com/p/819578ecea31828889ba016e95d7b7e2)
+CH4의 공통 API, 문서 챗봇, 상품 추천, RAG 평가를 하나의 개인 작업본에서 검증한다. FastAPI의 기본 실행은 가상 주거 자료를 쓰는 오프라인 모드다. 명시적으로 실연동을 선택하면 CH4 전용 DB와 로컬 모델을 초기화한다. 공식 상품 1,000건의 골든 QA 9문항은 두 검색 방식으로 비교했다. [공식 CH4 안내](https://app.notion.com/p/466578ecea3183a9a4ed01401f4b237d) · [상세 발제](https://app.notion.com/p/819578ecea31828889ba016e95d7b7e2)
 
 주제 재사용만 확인됐고 세부 요건을 주거 자료로 대체할 수 있는지는 미확인이다. 상품 평가는 튜터의 카탈로그와 이 개인 과제에서 만든 골든 QA를 사용했다.
 
@@ -8,7 +8,7 @@ CH4의 공통 API, 문서 챗봇, 상품 추천, RAG 평가를 하나의 개인 
 
 | 과제 | 구현·검증 범위 | 실측·실행 증빙 | 미완료 |
 | --- | --- | --- | --- |
-| 1. FastAPI 공통 인프라 | `lifespan`, `APIResponse`, 표준 400·422·500 응답, 공통 인터페이스 | 메모리 백엔드로 ASGI·로컬 HTTP 확인 | 공통 앱의 실제 PGVector·모델 초기화와 제출용 `lifespan`·422 캡처 |
+| 1. FastAPI 공통 인프라 | `lifespan`, `APIResponse`, 표준 400·422·500 응답, 공통 모델·DB 인터페이스 | 별도 실연동으로 PGVector·채팅·임베딩 시작 확인, Swagger·표준 422 실제 HTTP 확인 | 제출용 화면 캡처 |
 | 2. 문서 챗봇 | 청킹 미리보기, 해시 기반 증분 적재, 부서·검색 임계치, 구조화 인용과 근거 부족 처리 | 가상 문서의 재적재 스킵, 오래된 청크 제거, 출처 검증을 오프라인에서 확인 | 실제 DB에서의 증분·필터 검증, 실제 LLM 구조화 응답과 원문 출처 증빙 |
 | 3. 활동로그 상품 추천 | 모델코드 토큰화, BM25·벡터의 RRF 결합, 활동로그의 키워드·시맨틱 질의와 규칙 기반 추천 예제 | 평가 CLI가 공식 상품 1,000건의 PGVector 색인, BM25 검색과 LLM 재정렬을 사용 | 공식 카탈로그 동기화·모델코드 1위 검색·활동로그 기반 개인화 추천을 실제 HTTP로 검증하고 증빙 |
 | 4. RAGAS 평가·회귀 | 골든 QA 9문항, 동일 문항의 두 모드 상위 5개·답변 수집, 지표별 실패 진단과 회귀 판정 | CLI에서 RAGAS 4지표 72개, 결측 0건, 평균 지표 기준 회귀 통과 | `/v1/evaluations/dataset`, `/run`, `/regression`의 실제 데이터·평가기 연결과 실행 캡처 |
@@ -19,7 +19,7 @@ CH4의 공통 API, 문서 챗봇, 상품 추천, RAG 평가를 하나의 개인 
 
 - 공통 실행에는 Python 3.13 이상과 `uv`를 사용한다. 명령은 프로젝트 루트에서 실행한다. Windows 예시는 PowerShell 7 기준이다.
 - 오프라인 FastAPI에는 DB와 API 키가 필요 없다. 문서와 상품은 메모리 저장소와 128차원 해시 벡터를 사용하며 서버를 다시 시작하면 색인이 초기화된다.
-- 실측 CLI에는 `catalog-eval` 추가 의존성, `vector` 확장이 설치된 전용 로컬 PostgreSQL `ch4_personal`, OpenAI 키가 필요하다. 확인한 포트는 `127.0.0.1:5544`이고, 접속 URL은 `postgresql://<user>:<password>@127.0.0.1:5544/ch4_personal` 형식이다. CLI가 사용하는 상품 테이블은 `ch4_personal_catalog_v1`이다.
+- 실측 CLI에는 `catalog-eval` 추가 의존성, `vector` 확장이 설치된 전용 로컬 PostgreSQL `ch4_personal`, 모델 인증 환경이 필요하다. 확인한 포트는 `127.0.0.1:5544`이고, 접속 URL은 `postgresql://<user>:<password>@127.0.0.1:5544/ch4_personal` 형식이다. CLI가 사용하는 상품 테이블은 `ch4_personal_catalog_v1`이다.
 
 ## FastAPI 실행 및 Swagger 확인
 
@@ -43,6 +43,19 @@ Invoke-RestMethod "$base/v1/evaluations/dataset"
 
 `GET /v1/evaluations/dataset`은 가상 QA 4문항을 반환한다. `POST /v1/evaluations/run`은 오프라인 수집만 지원하고 지표는 `null`, 상태는 `not_measured`다. `collect_only=false` 요청은 `503 RAGAS_NOT_CONFIGURED`로 응답한다. 회귀 API는 `synthetic_local_test`로 표시한 입력에 대해 계산 규칙을 검증한다. 부서 필터는 문서 메타데이터에 적용한다.
 
+### 실연동 모드
+
+CH4 전용 DB를 실행하고 `vector` 확장을 준비한다. `uv sync --extra catalog-eval`로 DB 및 평가 의존성을 설치한 뒤, 사용하는 채팅·임베딩 드라이버도 로컬 환경에 설치한다. 앱은 `model=`을 받는 LangChain `BaseChatModel`, `Embeddings` 구현체를 로컬 환경변수로 선택한다. 드라이버의 인증 값은 해당 실행 환경에만 둔다. 임베딩 모델은 1,536차원 출력을 지원해야 한다.
+
+| 실행 환경변수 | 값 |
+| --- | --- |
+| `CH4_EXECUTION` | `live` |
+| `CH4_DATABASE_URL` | CH4 전용 `127.0.0.1:5544/ch4_personal` 접속 URL |
+| `CH4_CHAT_CLASS`, `CH4_EMBEDDING_CLASS` | 설치한 드라이버의 `package.module:Class` |
+| `CH4_CHAT_MODEL`, `CH4_EMBEDDING_MODEL` | 해당 드라이버에서 사용할 모델 이름 |
+
+위 값을 같은 터미널에 설정하고 오프라인 실행과 같은 `uvicorn` 명령으로 시작한다. 시작 시 DB와 `vector` 확장을 확인한 뒤, 학습용 짧은 문구로 채팅·임베딩을 각각 1회 확인한다. 검증한 HTTP 결과는 `/health` 200 (`backend=pgvector`, `embedding_dimensions=1536`), `/docs` 200, OpenAPI의 과제 경로 9개, 빈 질문의 표준 422다.
+
 ## 공식 상품 골든 QA 재현
 
 [튜터 상품 카탈로그](https://github.com/yonggyo1125/rag_practice/blob/f050442e4a804dddbebdfd47fcc66a75c5343a72/rag-enterprise-api/data/korean_products.json)의 상품 1,000건을 사용한다. 카탈로그 Git blob SHA는 `539b5b58697c9ea7634a0291017bd65243e18599`다. 골든 QA는 모델코드 정확 매칭, 단일 상품 질의, 상품 간 비교 각 3문항이다. 사전 확인은 상품 ID·모델명·정답의 수치나 사양을 원본과 대조한다. [카탈로그](data/korean_products.json) · [골든 QA](data/catalog_golden_qa.json)
@@ -52,19 +65,18 @@ uv sync --extra catalog-eval
 uv run --no-sync python -B -X utf8 -m src.catalog_eval
 ```
 
-두 번째 명령은 DB·모델 호출 없이 1,000건과 QA 9문항을 확인한다. 실제 평가에서는 `gpt-6-luna`와 `text-embedding-3-small`을 기본으로 사용한다. `CH4_CHAT_MODEL`, `CH4_EMBEDDING_MODEL`을 지정하면 비교 조건이 달라지므로, 아래 결과를 재현할 때는 기본 모델을 유지한다.
+두 번째 명령은 DB·모델 호출 없이 1,000건과 QA 9문항을 확인한다. 아래 결과를 재현할 때는 로컬 실측 JSON의 생성·임베딩 모델과 동일한 모델을 사용한다.
 
-실측은 DB·모델을 사용한다. 전용 PowerShell 터미널에서 접속 URL과 키를 환경변수로 주입한다. 저장된 결과를 보존하기 위해 재현 명령은 별도 파일에 출력한다.
+실측은 DB·모델을 사용한다. 드라이버의 인증 환경을 설정한 전용 PowerShell 터미널에서 접속 URL을 주입한다. 저장된 결과를 보존하기 위해 재현 명령은 별도 파일에 출력한다.
 
 ```powershell
 $env:CH4_DATABASE_URL = Read-Host -MaskInput 'CH4 전용 PostgreSQL 접속 URL'
-$env:OPENAI_API_KEY = Read-Host -MaskInput 'OpenAI API 키'
 try {
     # 전체 평가에 앞서 별도 스모크가 필요한 경우에만 실행
     # uv run --no-sync python -B -X utf8 -m src.catalog_eval --execute --limit 1 --output evidence/catalog_eval_smoke_repro.json
     uv run --no-sync python -B -X utf8 -m src.catalog_eval --execute --output evidence/catalog_eval_repro.json
 } finally {
-    Remove-Item Env:CH4_DATABASE_URL, Env:OPENAI_API_KEY -ErrorAction SilentlyContinue
+    Remove-Item Env:CH4_DATABASE_URL -ErrorAction SilentlyContinue
 }
 ```
 
