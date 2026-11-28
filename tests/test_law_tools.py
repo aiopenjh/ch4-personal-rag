@@ -61,6 +61,17 @@ class ToolFlowTests(unittest.TestCase):
         self.assertEqual((skipped["status"], skipped["tool_calls"], skipped["sources"]), ("no_tool_call", [], []))
         self.index.retrieve.assert_not_called()
 
+    def test_non_json_tool_answer_uses_existing_structured_answer_and_same_evidence(self):
+        self.replies(AIMessage(content="", tool_calls=[call("called")]),
+                     AIMessage(content="형식이 맞지 않는 도구 답변"))
+        repaired = {"status": "answered", "answer": "정형화한 답변 [1]", "sources": [self.source.metadata]}
+        self.index.answer = Mock(return_value=repaired)
+        result = run_law_tools(self.index, "임대차 질문")
+        self.index.answer.assert_called_once_with("임대차 질문", [self.source])
+        self.index.retrieve.assert_called_once()
+        self.assertEqual(result, {**repaired, "tool_calls": [
+            {"id": "called", "name": TOOL_NAME, "result_count": 1}]})
+
     def test_call_budget_rejects_a_third_search(self):
         self.replies(AIMessage(content="", tool_calls=[call("1"), call("2")]),
                      AIMessage(content="", tool_calls=[call("3")]))

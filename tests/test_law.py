@@ -1,7 +1,7 @@
 import os
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -11,8 +11,8 @@ from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
 
 from shared.models import (ActivityMatch, ActivityRanking, AnswerPart, AnswerPlan, CitedAnswerOutput,
-                           EvidenceRanking, GroundedAnswer, SearchScope)
-from shared.services.law import LawCorpus, LawIndex
+                           EvidenceRanking, GroundedAnswer, LawQuestionRoute, SearchScope)
+from shared.services.law import CONFIRM_SUBJECT, LawCorpus, LawIndex
 from src.law_eval import compare, read_inputs
 from src.main import create_app
 
@@ -76,6 +76,7 @@ class LawApiTests(unittest.TestCase):
             return AIMessage(content=marker)
 
         structured = (
+            LawQuestionRoute(route="proceed"),
             AnswerPlan(requirements=[{"requirement": "적용 범위", "search_query": "임대차 적용 범위"}]),
             EvidenceRanking(matches=[{"requirement_number": 1, "candidate_numbers": [1]}]),
             GroundedAnswer(parts=[AnswerPart(requirement_number=1, text="주거용 건물에 적용합니다.", cited_numbers=[1])]),
@@ -113,6 +114,7 @@ class LawApiTests(unittest.TestCase):
             with self.subTest(draft=draft):
                 with (patch.object(index, "runtime", SimpleNamespace(chat=RunnableLambda(draft))),
                       patch.object(index, "_indexed", return_value=set(index.docs)),
+                      patch.object(index, "_structured", return_value=LawQuestionRoute(route="proceed")),
                       patch.object(index, "_dense", return_value=[]) as dense):
                     response = self.client.post("/v1/chatbot/ask", json={
                         "question": question, "hyde": True, "mode": "vector_only"})
@@ -121,6 +123,66 @@ class LawApiTests(unittest.TestCase):
                 self.assertEqual(response.json()["data"]["search_experiment"], {"hyde": "fallback"})
                 self.assertEqual(response.json()["data"]["sources"], [])
                 self.assertNotIn("내부 실패", response.text)
+
+    def test_live_question_gate_is_shared_by_chat_paths(self):
+        index = self.client.app.state.law
+        cases = (
+            ("전세가 묵시적으로 갱신됐는데 중간에 나가려면 어떻게 해?", "proceed"),
+            ("전세가 묵시적으로 갱신됬는데 중간에 나가려면 어떻게 해?", "proceed"),
+            ("그게 묵시적으로 갱신됐는데 중간에 나가려면 어떻게 해?", "needs_clarification"),
+            ("바이올린 활을 보관하는 방법 알려 줘.", "out_of_scope"),
+        )
+        citation = {"article": "제6조의2", "source_url": "https://www.law.go.kr/example"}
+        result = {"status": "answered", "answer": "공식 조문 답변 [1]", "sources": [citation]}
+        for path, options in (("/v1/chatbot/ask", {}), ("/v1/chatbot/ask", {"hyde": True}),
+                              ("/v1/chatbot/ask/tools", {})):
+            for question, route in cases:
+                with self.subTest(path=path, options=options, route=route):
+                    chat = Mock()
+                    decide = chat.with_structured_output.return_value.invoke
+                    decide.return_value = {"route": route}
+                    with (patch.object(index, "runtime", SimpleNamespace(chat=chat)),
+                          patch.object(index, "require_index") as check_index,
+                          patch.object(index, "retrieve_for_answer", return_value=([], {"hyde": "applied"})) as search,
+                          patch.object(index, "answer", return_value=result) as answer,
+                          patch("src.main.run_law_tools", return_value={**result, "tool_calls": [{"id": "1"}]}) as tools):
+                        response = self.client.post(path, json={"question": question, "min_similarity": 0, **options})
+                    self.assertEqual(response.status_code, 200)
+                    chat.with_structured_output.assert_called_once_with(LawQuestionRoute)
+                    self.assertIn(question, decide.call_args.args[0][-1][1])
+                    data = response.json()["data"]
+                    if route == "proceed":
+                        self.assertEqual((data["status"], data["sources"]), ("answered", [citation]))
+                        if path.endswith("/tools"):
+                            self.assertEqual(tools.call_args.args[1], question)
+                            search.assert_not_called()
+                        else:
+                            self.assertEqual(search.call_args.args[0], question)
+                            self.assertEqual(search.call_args.kwargs["hyde"], options.get("hyde", False))
+                            self.assertEqual(answer.call_args.args[0], question)
+                    else:
+                        status = "needs_clarification" if route == "needs_clarification" else "insufficient_evidence"
+                        self.assertEqual((data["status"], data["sources"]), (status, []))
+                        if route == "needs_clarification":
+                            self.assertEqual(data["answer"], CONFIRM_SUBJECT)
+                        self.assertNotIn("search_experiment", data)
+                        check_index.assert_not_called()
+                        search.assert_not_called()
+                        answer.assert_not_called()
+                        tools.assert_not_called()
+
+    def test_question_gate_model_failure_stays_an_error(self):
+        index = self.client.app.state.law
+        chat = Mock()
+        chat.with_structured_output.return_value.invoke.side_effect = RuntimeError("private detail")
+        with (patch.object(index, "runtime", SimpleNamespace(chat=chat)),
+              patch.object(index, "retrieve_for_answer") as search, patch("src.main.run_law_tools") as tools):
+            for path in ("/v1/chatbot/ask", "/v1/chatbot/ask/tools"):
+                response = self.client.post(path, json={"question": "계약갱신이 궁금합니다."})
+                self.assertEqual((response.status_code, response.json()["code"]), (502, "LAW_QUESTION_ROUTE_FAILED"))
+                self.assertNotIn("private detail", response.text)
+        search.assert_not_called()
+        tools.assert_not_called()
 
     def test_scope_and_threshold_apply_to_hybrid_results(self):
         query = "주택임대차보호법 제6조의2"

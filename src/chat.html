@@ -190,7 +190,7 @@ const feedback = byId('feedback');
 const send = byId('send');
 const hyde = byId('hyde');
 const labels = {
-  answered:'답변', partial_evidence:'일부 근거 확인', insufficient_evidence:'근거 부족',
+  answered:'답변', needs_clarification:'확인 필요', partial_evidence:'일부 근거 확인', insufficient_evidence:'근거 부족',
   no_tool_call:'도구 호출 없음', offline_preview:'오프라인 검색 미리보기'
 };
 const draftKey = 'ch4-law-question';
@@ -264,7 +264,7 @@ function officialUrl(value) {
 function show(question, mode, result, errorKind) {
   const box = add('article', '', byId('replies'), 'reply');
   if (errorKind) box.classList.add('error');
-  else if (['partial_evidence','insufficient_evidence','no_tool_call'].includes(result.status)) box.classList.add('notice');
+  else if (['needs_clarification','partial_evidence','insufficient_evidence','no_tool_call'].includes(result.status)) box.classList.add('notice');
   const head = add('div', '', box, 'reply-top');
   add('h2', question, head);
   const meta = add('div', '', head, 'reply-meta');

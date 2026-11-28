@@ -90,6 +90,10 @@ class AnswerPlan(RequestModel):
     requirements: list[AnswerRequirement] = Field(min_length=1, max_length=4)
 
 
+class LawQuestionRoute(RequestModel):
+    route: Literal["proceed", "needs_clarification", "out_of_scope"]
+
+
 class RequirementEvidence(RequestModel):
     requirement_number: Annotated[int, Field(ge=1)]
     candidate_numbers: list[Annotated[int, Field(ge=1)]] = Field(max_length=2)

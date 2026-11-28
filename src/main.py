@@ -84,11 +84,13 @@ def create_app(data_dir=None):
     @app.post("/v1/chatbot/ask")
     def ask(body: AskRequest, request: Request) -> APIResponse[dict]:
         index = request.app.state.law
-        index.require_index()
-        docs, trace = index.retrieve_for_answer(body.question, body.mode, scope=body, hyde=body.hyde)
-        answer = index.answer(body.question, docs, requirements=trace.get("requirements"))
-        if body.hyde:
-            answer = {**answer, "search_experiment": {"hyde": trace["hyde"]}}
+        answer = index.screen_question(body.question, body)
+        if answer is None:
+            index.require_index()
+            docs, trace = index.retrieve_for_answer(body.question, body.mode, scope=body, hyde=body.hyde)
+            answer = index.answer(body.question, docs, requirements=trace.get("requirements"))
+            if body.hyde:
+                answer = {**answer, "search_experiment": {"hyde": trace["hyde"]}}
         return ok(index, {**answer, "as_of": index.corpus.manifest["as_of"], "mode": body.mode})
 
     @app.post("/v1/laws/search")
@@ -103,7 +105,11 @@ def create_app(data_dir=None):
     @app.post("/v1/chatbot/ask/tools")
     def ask_tools(body: ToolAskRequest, request: Request) -> APIResponse[dict]:
         index = request.app.state.law
-        result = run_law_tools(index, body.question, scope=body)
+        result = index.screen_question(body.question, body)
+        if result is None:
+            result = run_law_tools(index, body.question, scope=body)
+        else:
+            result["tool_calls"] = []
         return ok(index, {**result, "as_of": index.corpus.manifest["as_of"]})
 
     @app.post("/v1/laws/activity")
