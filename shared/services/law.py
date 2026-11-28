@@ -568,7 +568,6 @@ class LawIndex:
                 "LAW_ACTIVITY_EVIDENCE_FAILED")
             matches = result.matches
         else:
-            # The offline example connects exact words only.
             matches = []
             for number, doc in enumerate(docs[:5], 1):
                 for qn in range(len(questions) - 1, -1, -1):

@@ -109,8 +109,7 @@ def run_law_tools(index, question, *, scope=None):
             try:
                 result = CitedAnswerOutput.model_validate_json(content)
             except ValidationError:
-                # A tool already ran. Repair the response with the existing structured
-                # generator and those verified documents, without another search.
+                # Reuse the verified documents to avoid another tool call.
                 return {**index.answer(question, documents), "tool_calls": executed}
             return {**cited_answer(result, documents), "tool_calls": executed}
 

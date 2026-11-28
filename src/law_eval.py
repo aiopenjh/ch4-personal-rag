@@ -132,7 +132,6 @@ def compare(by_mode):
     ids = sorted(base)
     if not ids or set(ids) != set(improved) or len(ids) != len(by_mode[MODES[0]]) or len(ids) != len(by_mode[MODES[1]]):
         raise ValueError("Both modes must use exactly the same unique golden IDs.")
-    # Headline deltas only when every item has all four paired measurements.
     valid = [i for i in ids if all(group[i]["metrics"].get(m) is not None
                                     for m in METRICS for group in (base, improved))]
     summary = {mode: {m: sum(group[i]["metrics"][m] for i in valid) / len(valid) if valid else None
