@@ -1,8 +1,10 @@
 """Personal CH4 housing-law HTTP API."""
 from contextlib import asynccontextmanager
 import os
+from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse
 
 from shared.core.config import LiveSettings, settings
 from shared.core.exception_handlers import register_exception_handlers
@@ -27,8 +29,16 @@ def create_app(data_dir=None):
             raise RuntimeError("CH4_EXECUTION은 offline_synthetic 또는 live여야 합니다.")
         corpus = LawCorpus.load(data_dir or DATA)
         cases, golden_hash = read_inputs(corpus)
+        config = None
+        if execution == "live":
+            from dotenv import load_dotenv
+            load_dotenv(DATA.parent / ".env", override=False)
+            try:
+                config = LiveSettings.from_env()
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from None
         try:
-            runtime = initialize_runtime(LiveSettings.from_env()) if execution == "live" else None
+            runtime = initialize_runtime(config) if config is not None else None
             app.state.law = LawIndex(corpus, runtime)
         except Exception as exc:
             logger.error("lifespan startup_failed component=law_runtime type=%s", type(exc).__name__)
@@ -48,12 +58,17 @@ def create_app(data_dir=None):
     def ok(index, data):
         return APIResponse.ok({"execution": "live" if index.runtime else settings.execution, **data})
 
+    @app.get("/", include_in_schema=False)
+    def chat_page():
+        return FileResponse(Path(__file__).with_name("chat.html"), media_type="text/html")
+
     @app.get("/health")
     def health(request: Request) -> APIResponse[dict]:
         index = request.app.state.law
         return ok(index, {"ready": True, "backend": "langchain_pgvector" if index.runtime else "in_memory",
                           "external_calls_enabled": bool(index.runtime), "as_of": index.corpus.manifest["as_of"],
-                          "source_articles": len(index.corpus.articles), "total_chunks": len(index.docs)})
+                          "source_articles": len(index.corpus.articles), "total_chunks": len(index.docs),
+                          "law_names": index.names})
 
     @app.post("/v1/chatbot/chunks/preview")
     def chunks_preview(body: PreviewRequest, request: Request) -> APIResponse[dict]:
@@ -69,7 +84,7 @@ def create_app(data_dir=None):
     def ask(body: AskRequest, request: Request) -> APIResponse[dict]:
         index = request.app.state.law
         index.require_index()
-        docs, trace = index.retrieve_for_answer(body.question, body.mode)
+        docs, trace = index.retrieve_for_answer(body.question, body.mode, scope=body)
         answer = index.answer(body.question, docs, requirements=trace.get("requirements"))
         return ok(index, {**answer, "as_of": index.corpus.manifest["as_of"], "mode": body.mode})
 
@@ -77,14 +92,15 @@ def create_app(data_dir=None):
     def search(body: SearchRequest, request: Request) -> APIResponse[dict]:
         index = request.app.state.law
         index.require_index()
-        docs = index.retrieve(body.query, body.mode, top_k=body.top_k)
-        return ok(index, {"items": [{**citation(doc), "rank": rank} for rank, doc in enumerate(docs, 1)],
+        docs = index.retrieve(body.query, body.mode, top_k=body.top_k, scope=body)
+        return ok(index, {"status": "found" if docs else "insufficient_evidence",
+                          "items": [{**citation(doc), "rank": rank} for rank, doc in enumerate(docs, 1)],
                           "mode": body.mode, "model_reranked": bool(index.runtime and body.mode == "hybrid_rerank")})
 
     @app.post("/v1/chatbot/ask/tools")
     def ask_tools(body: ToolAskRequest, request: Request) -> APIResponse[dict]:
         index = request.app.state.law
-        result = run_law_tools(index, body.question)
+        result = run_law_tools(index, body.question, scope=body)
         return ok(index, {**result, "as_of": index.corpus.manifest["as_of"]})
 
     @app.post("/v1/laws/activity")

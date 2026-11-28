@@ -1,6 +1,7 @@
+from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 SearchMode = Literal["vector_only", "hybrid", "hybrid_rerank"]
 EvalMode = Literal["vector_only", "hybrid_rerank"]
@@ -28,16 +29,22 @@ class IndexRequest(RequestModel):
     """Only the pinned public corpus can be indexed."""
 
 
-class AskRequest(RequestModel):
+class SearchScope(RequestModel):
+    law_name: str | None = Field(default=None, min_length=1, max_length=90)
+    snapshot: date | None = None
+    min_similarity: FiniteFloat | None = Field(default=None, ge=0, le=1)
+
+
+class AskRequest(SearchScope):
     question: Question
     mode: EvalMode = "hybrid_rerank"
 
 
-class ToolAskRequest(RequestModel):
+class ToolAskRequest(SearchScope):
     question: Question
 
 
-class SearchRequest(RequestModel):
+class SearchRequest(SearchScope):
     query: Question
     mode: SearchMode = "hybrid"
     top_k: int = Field(default=5, ge=1, le=10)
@@ -60,6 +67,17 @@ class RewrittenQueryOutput(RequestModel):
 
 class RerankOutput(RequestModel):
     candidate_indices: list[int]
+
+
+class ActivityMatch(RequestModel):
+    candidate_number: int = Field(ge=1)
+    question_number: int = Field(ge=0)
+    reason: str = Field(min_length=1, max_length=200)
+    evidence_line: str = Field(min_length=8, max_length=240)
+
+
+class ActivityRanking(RequestModel):
+    matches: list[ActivityMatch] = Field(max_length=5)
 
 
 class AnswerRequirement(RequestModel):

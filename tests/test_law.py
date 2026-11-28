@@ -5,7 +5,9 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from shared.core.exceptions import SharedException
-from shared.models import AnswerPart, CitedAnswerOutput, GroundedAnswer
+from langchain_core.documents import Document
+
+from shared.models import ActivityMatch, ActivityRanking, AnswerPart, CitedAnswerOutput, GroundedAnswer, SearchScope
 from shared.services.law import LawCorpus, LawIndex
 from src.law_eval import compare, read_inputs
 from src.main import create_app
@@ -56,6 +58,31 @@ class LawApiTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200)
         self.assertEqual(result.json()["data"]["status"], "offline_preview")
         self.assertEqual(result.json()["data"]["sources"], [])
+
+    def test_scope_and_threshold_apply_to_hybrid_results(self):
+        query = "주택임대차보호법 제6조의2"
+        scoped = self.client.post("/v1/laws/search", json={
+            "query": query, "law_name": "주거급여법", "snapshot": "2026-11-28"})
+        self.assertEqual(scoped.status_code, 200)
+        self.assertTrue(scoped.json()["data"]["items"])
+        self.assertEqual({row["law_name"] for row in scoped.json()["data"]["items"]}, {"주거급여법"})
+        filtered = self.client.post("/v1/laws/search", json={"query": query, "min_similarity": 1})
+        self.assertEqual(filtered.json()["data"]["status"], "insufficient_evidence")
+        self.assertEqual(filtered.json()["data"]["items"], [])
+        unknown = self.client.post("/v1/laws/search", json={"query": query, "snapshot": "2020-01-01"})
+        self.assertEqual((unknown.status_code, unknown.json()["code"]), (422, "LAW_SNAPSHOT_UNAVAILABLE"))
+
+    def test_chat_page_and_keyless_activity(self):
+        page = self.client.get("/")
+        self.assertIn("text/html", page.headers["content-type"])
+        self.assertIn("/v1/chatbot/ask/tools", page.text)
+        recent = "주택임대차보호법의 임차인 계약해지"
+        result = self.client.post("/v1/laws/activity", json={
+            "question": "주택임대차보호법 제6조의2", "recent_questions": [recent]})
+        self.assertEqual(result.status_code, 200)
+        items = result.json()["data"]["items"]
+        self.assertTrue(items[0]["evidence_line"])
+        self.assertEqual(items[0]["related_question"], recent)
 
     def test_offline_golden_and_real_metrics_are_distinct(self):
         cases = self.client.get("/v1/evaluations/dataset").json()["data"]["dataset"]
@@ -139,6 +166,28 @@ class EvidenceTests(unittest.TestCase):
             docs, trace = self.index.retrieve_for_answer("질문", "vector_only", dense=[source])
         planner.assert_not_called()
         self.assertEqual(([doc.id for doc in docs], trace), ([source], {}))
+
+    def test_postgres_scope_is_sent_before_cosine_distance_filter(self):
+        name = "주택임대차보호법"
+        keys = self.index.by_article[(name, "제6조의2")] + self.index.by_article[(name, "제1조")]
+        original = [self.index.docs[key] for key in keys]
+        stored = [Document(id=f"{self.index.collection}:{d.id}", page_content=d.page_content,
+                           metadata={**d.metadata, "fingerprint": self.index.fingerprint}) for d in original]
+        scope = SearchScope(law_name=name, snapshot="2026-11-28", min_similarity=0.5)
+        with patch.object(self.index.store, "similarity_search_with_score",
+                          return_value=list(zip(stored, (0.2, 0.7)))) as search:
+            self.assertEqual(self.index._dense("질문", scope), keys[:1])
+        self.assertEqual(search.call_args.kwargs["filter"],
+                         {"fingerprint": self.index.fingerprint, "law_name": name})
+
+    def test_activity_rejects_excerpt_not_in_official_chunk(self):
+        doc = next(iter(self.index.docs.values()))
+        fake = ActivityMatch(candidate_number=1, question_number=1, reason="이전 질문 관련",
+                             evidence_line="실제로 존재하지 않는 임의 문장입니다.")
+        with patch.object(self.index, "_structured", return_value=ActivityRanking(matches=[fake])):
+            with self.assertRaises(SharedException) as raised:
+                self.index.activity_evidence("질문", ["이전 질문"], [doc])
+        self.assertEqual(raised.exception.error_code, "INVALID_LAW_ACTIVITY_EVIDENCE")
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ from langchain_core.tools import tool
 from pydantic import Field, ValidationError, model_validator
 
 from shared.core.exceptions import SharedException
-from shared.models import CitedAnswerOutput, Question, RequestModel
+from shared.models import CitedAnswerOutput, Question, RequestModel, SearchScope
 from shared.services.law import NO_EVIDENCE, citation, cited_answer
 
 MAX_TOOL_CALLS = 2
@@ -39,11 +39,12 @@ class LawToolSearchInput(RequestModel):
         return self
 
 
-def run_law_tools(index, question):
+def run_law_tools(index, question, *, scope=None):
     if index.runtime is None:
         raise SharedException("법령 도구 연동은 실연동 모드가 필요합니다.", status_code=503,
                               error_code="LAW_TOOL_NOT_CONFIGURED")
     index.require_index()
+    scoped_name = index.scope_name(scope) if scope is not None else None
     documents = []
     numbers = {}
     executed = []
@@ -55,12 +56,13 @@ def run_law_tools(index, question):
             name = index.law_names.get(re.sub(r"\s", "", law_name))
             number = re.sub(r"\s", "", article)
             allowed = set(index.by_article.get((name, number), ()))
-            if not allowed:
+            if not allowed or (scoped_name is not None and name != scoped_name):
                 return {"status": "no_results", "results": []}
-            found = index.retrieve(f"{name} {number}", "hybrid", keyword=query, semantic=query)
+            exact_scope = (scope or SearchScope()).model_copy(update={"law_name": name})
+            found = index.retrieve(f"{name} {number}", "hybrid", keyword=query, semantic=query, scope=exact_scope)
             found = [doc for doc in found if doc.id in allowed]
         else:
-            found = index.retrieve(query, "hybrid")
+            found = index.retrieve(query, "hybrid", scope=scope)
 
         results = []
         for doc in found:

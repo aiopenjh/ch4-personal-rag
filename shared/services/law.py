@@ -13,7 +13,7 @@ from rank_bm25 import BM25Okapi
 
 from shared.core.exceptions import SharedException
 from shared.core.vector_store import get_vector_store, tokenize
-from shared.models import (AnswerPlan, CitedAnswerOutput, EvidenceRanking, GroundedAnswer,
+from shared.models import (ActivityMatch, ActivityRanking, AnswerPlan, CitedAnswerOutput, EvidenceRanking, GroundedAnswer,
                            RewrittenQueryOutput, RerankOutput)
 
 DATA = Path(__file__).resolve().parents[2] / "data"
@@ -183,23 +183,54 @@ class LawIndex:
             raise SharedException("공식 법령 조문 색인을 먼저 동기화하세요.", status_code=409,
                                   error_code="LAW_INDEX_REQUIRED")
 
-    def _dense(self, query):
+    def scope_name(self, scope):
+        if scope is None:
+            return None
+        if scope.snapshot and scope.snapshot.isoformat() != self.corpus.manifest["as_of"]:
+            raise SharedException("지정한 스냅샷이 개인 법령 색인에 없습니다.", status_code=422,
+                                  error_code="LAW_SNAPSHOT_UNAVAILABLE")
+        if scope.law_name:
+            name = self.law_names.get(re.sub(r"\s", "", scope.law_name))
+            if name is None:
+                raise SharedException("지정한 법령명이 개인 법령 색인에 없습니다.", status_code=422,
+                                      error_code="LAW_NAME_UNAVAILABLE")
+            return name
+        return None
+
+    def _dense(self, query, scope=None):
+        name = self.scope_name(scope)
+        metadata_filter = {"fingerprint": self.fingerprint}
+        if name:
+            metadata_filter["law_name"] = name
         if self.runtime:
-            prefilter = {"fingerprint": self.fingerprint}
+            prefilter = metadata_filter
         else:
-            prefilter = lambda doc: doc.metadata["fingerprint"] == self.fingerprint
+            prefilter = lambda doc: all(doc.metadata.get(k) == v for k, v in metadata_filter.items())
         hits = self.store.similarity_search_with_score(query, k=20, filter=prefilter)
         verified = []
-        for doc, _ in hits:
+        for doc, score in hits:
             key = doc.metadata.get("chunk_id")
             canonical = self.docs.get(key)
             if (canonical is None or doc.id != f"{self.collection}:{key}"
                     or doc.page_content != canonical.page_content
-                    or doc.metadata != {**citation(canonical), "fingerprint": self.fingerprint}):
+                    or doc.metadata != {**citation(canonical), "fingerprint": self.fingerprint}
+                    or (name and doc.metadata["law_name"] != name)):
                 raise SharedException("검색 근거가 공식 원문 스냅샷과 일치하지 않습니다.", status_code=503,
                                       error_code="LAW_SOURCE_MISMATCH")
+            if scope is not None and scope.min_similarity is not None:
+                similarity = 1 - score if self.runtime else score
+                if similarity < scope.min_similarity:
+                    continue
             verified.append(key)
         return verified
+
+    def _allowed(self, scope, dense):
+        name = self.scope_name(scope)
+        if scope is not None and scope.min_similarity is not None:
+            return set(dense)
+        if name:
+            return {key for key, doc in self.docs.items() if doc.metadata["law_name"] == name}
+        return None
 
     def _exact(self, query):
         compact = re.sub(r"\s", "", query)
@@ -210,20 +241,22 @@ class LawIndex:
         name, article = next(iter(names)), next(iter(articles))
         return self.by_article.get((name, article), [])
 
-    def _lexical(self, query, limit=20):
+    def _lexical(self, query, limit=20, allowed=None):
         query_tokens = tokenize(query)
         wanted = set(query_tokens)
         scores = self.bm25.get_scores(query_tokens)
-        matched = (i for i, terms in enumerate(self.tokens) if wanted.intersection(terms))
+        matched = (i for i, terms in enumerate(self.tokens)
+                   if (allowed is None or self.ids[i] in allowed) and wanted.intersection(terms))
         return [self.ids[i] for i in sorted(matched, key=lambda i: (-scores[i], self.ids[i]))[:limit]]
 
-    def retrieve(self, question, mode, *, keyword=None, semantic=None, top_k=TOP_K, dense=None, history=None):
+    def retrieve(self, question, mode, *, keyword=None, semantic=None, top_k=TOP_K, dense=None, history=None, scope=None):
         if dense is None:
-            dense = self._dense(semantic or question)
+            dense = self._dense(semantic or question, scope)
         if mode == "vector_only":
             return [self.docs[key] for key in dense[:top_k]]
-        lexical = self._lexical(keyword or question)
-        exact = self._exact(question)
+        allowed = self._allowed(scope, dense)
+        lexical = self._lexical(keyword or question, allowed=allowed)
+        exact = [key for key in self._exact(question) if allowed is None or key in allowed]
         fused = _rrf(lexical, dense)
         exact_order = [key for key in fused if key in exact] + exact
         candidates = list(dict.fromkeys(exact_order[:1] + fused + exact))[:max(10, top_k)]
@@ -258,16 +291,21 @@ class LawIndex:
                 linked.extend(self.by_article.get((title, re.sub(r"\s", "", number)), ()))
         return list(dict.fromkeys(linked))
 
-    def answer_evidence(self, question, dense):
+    def answer_evidence(self, question, dense, scope=None):
+        allowed = self._allowed(scope, dense)
+        if allowed == set():
+            return [], {}
         plan = self._structured(AnswerPlan,
             "원래 질문에서 반드시 회신해야 하는 항목만 1~4개로 정리한다. 대상·적용 조건·예외·기한·숫자와 "
             "단위를 유지한다. 여러 값을 각각 물으면 항목을 분리한다. search_query에는 같은 뜻의 일반적인 법률 "
             "용어를 덧붙일 수 있지만 답·법령 번호를 추측하지 않는다. 각 requirement는 사용자가 실제 묻는 항목으로 쓴다.",
             {"question": question}, "LAW_PLAN_FAILED")
         requirements = [slot.requirement for slot in plan.requirements]
-        seeds = list(dict.fromkeys(self._exact(question)[:1] + _rrf(self._lexical(question), dense)))[:10]
-        terms = list(dict.fromkeys(key for slot in plan.requirements for key in self._lexical(slot.search_query, 2)))
-        linked = self._linked_evidence(seeds[:4] + terms)
+        exact = [key for key in self._exact(question) if allowed is None or key in allowed]
+        seeds = list(dict.fromkeys(exact[:1] + _rrf(self._lexical(question, allowed=allowed), dense)))[:10]
+        terms = list(dict.fromkeys(key for slot in plan.requirements
+                                   for key in self._lexical(slot.search_query, 2, allowed)))
+        linked = [key for key in self._linked_evidence(seeds[:4] + terms) if allowed is None or key in allowed]
         candidates = list(dict.fromkeys(seeds + linked[:6] + terms))[:24]
         trace = {"requirements": requirements, "candidate_ids": candidates,
                  "linked_candidate_ids": [key for key in linked if key in candidates]}
@@ -336,12 +374,12 @@ class LawIndex:
                 "sources": [{**citation(docs[n - 1]), "citation_number": n} for n in dict.fromkeys(all_numbers)],
                 "missing_requirements": missing}
 
-    def retrieve_for_answer(self, question, mode, *, dense=None):
+    def retrieve_for_answer(self, question, mode, *, dense=None, scope=None):
         if self.runtime and mode == "hybrid_rerank":
             if dense is None:
-                dense = self._dense(question)
-            return self.answer_evidence(question, dense)
-        return self.retrieve(question, mode, dense=dense), {}
+                dense = self._dense(question, scope)
+            return self.answer_evidence(question, dense, scope)
+        return self.retrieve(question, mode, dense=dense, scope=scope), {}
 
     def answer(self, question, docs, *, requirements=None):
         if requirements is not None:
@@ -371,10 +409,52 @@ class LawIndex:
         else:
             combined = " ".join([question, *history])
             queries = RewrittenQueryOutput(keyword_query=combined, semantic_query=combined)
-        docs = self.retrieve(question, "hybrid_rerank", keyword=queries.keyword_query,
-                             semantic=queries.semantic_query, history=history)
-        return {"queries": queries.model_dump(), "items": [citation(doc) for doc in docs],
+        docs = self.retrieve(question, "hybrid", keyword=queries.keyword_query, semantic=queries.semantic_query,
+                             top_k=10)
+        items = self.activity_evidence(question, history, docs)
+        return {"queries": queries.model_dump(), "items": items,
                 "reranker": "structured_model" if self.runtime else "offline_rrf"}
+
+    def activity_evidence(self, question, history, docs):
+        if not docs:
+            return []
+        questions = [question, *history]
+        if self.runtime:
+            result = self._structured(ActivityRanking,
+                "질문 기록과 직접 관련된 법령 후보를 관련도 순으로 최대 다섯 개 고른다. "
+                "후보와 질문 번호를 지정하고 실제 질문과 조문이 어떻게 연결되는지 한 문장으로 설명한다. "
+                "evidence_line에는 그 이유를 뒷받침하는 후보 원문의 연속된 한 줄을 그대로 쓴다. "
+                "관련 근거가 없으면 후보를 제외한다. 후보 번호는 1부터, 현재 질문은 0, 이전 질문은 1부터다.",
+                {"questions": [{"number": n, "text": q} for n, q in enumerate(questions)],
+                 "candidates": [{"number": n, "text": d.page_content} for n, d in enumerate(docs, 1)]},
+                "LAW_ACTIVITY_EVIDENCE_FAILED")
+            matches = result.matches
+        else:
+            # The offline example connects exact words only.
+            matches = []
+            for number, doc in enumerate(docs[:5], 1):
+                for qn in range(len(questions) - 1, -1, -1):
+                    words = re.findall(r"[가-힣]{3,}", questions[qn])
+                    word = next((w for w in words if w in doc.page_content), None)
+                    if word:
+                        line = next(line.strip() for line in doc.page_content.splitlines() if word in line)
+                        matches.append(ActivityMatch(candidate_number=number, question_number=qn,
+                            reason=f"질문과 공식 청크에 ‘{word}’가 함께 나옵니다.", evidence_line=line[:240]))
+                        break
+        items, seen = [], set()
+        for match in matches:
+            if match.candidate_number > len(docs) or match.question_number >= len(questions):
+                raise SharedException("질문 기록과 조문 근거를 연결할 수 없습니다.", status_code=502,
+                                      error_code="INVALID_LAW_ACTIVITY_EVIDENCE")
+            doc = docs[match.candidate_number - 1]
+            excerpt = " ".join(match.evidence_line.split())
+            if doc.id in seen or excerpt not in " ".join(doc.page_content.split()):
+                raise SharedException("질문 기록의 인용문이 공식 청크와 일치하지 않습니다.", status_code=502,
+                                      error_code="INVALID_LAW_ACTIVITY_EVIDENCE")
+            seen.add(doc.id)
+            items.append({**citation(doc), "reason": match.reason,
+                          "related_question": questions[match.question_number], "evidence_line": excerpt})
+        return items
 
     def _structured(self, schema, instruction, payload, error_code):
         try:

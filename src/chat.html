@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>주거 법령 챗봇</title>
+<style>
+:root{color-scheme:light;font-family:"Malgun Gothic",system-ui,sans-serif;color:#172923;background:#f3f6f3}
+*{box-sizing:border-box}body{margin:0}main{max-width:820px;margin:auto;padding:36px 20px 64px}
+header{display:flex;gap:12px;flex-wrap:wrap;justify-content:space-between;align-items:baseline;border-bottom:1px solid #cbd9d0;margin-bottom:20px}
+h1{font-size:clamp(24px,5vw,34px);margin:0 0 12px}header a,a{color:#12583e}
+#server{font-size:.88rem;color:#315f4e}form,article{background:#fff;border:1px solid #cbd9d0;border-radius:12px;padding:18px}
+fieldset{border:0;padding:0;margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:12px}
+label{display:grid;gap:6px;font-size:.88rem;font-weight:650}select,input,textarea,button{font:inherit;color:inherit}
+select,input,textarea{min-width:0;width:100%;padding:9px;border:1px solid #95a99e;border-radius:6px;background:#fff}
+textarea{resize:vertical;min-height:92px}label.prompt{margin-top:16px}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}button{border:1px solid #267155;background:#246649;color:white;padding:9px 15px;border-radius:6px;cursor:pointer}
+button.secondary{background:#fff;color:#205340}button:disabled{opacity:.55;cursor:wait}
+#feedback{margin-top:10px;min-height:1.2em;color:#37594b}#replies{display:grid;gap:12px;margin-top:16px}
+article h2{font-size:1rem;margin:0 0 8px}article p{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;margin:8px 0}
+article ul{padding-left:20px;margin:8px 0}article li{margin:5px 0}.status{color:#325d4c;font-size:.85rem}.error .status{color:#9c3526}
+</style>
+</head>
+<body>
+<main>
+  <header><h1>주거 법령 챗봇</h1><p id="server" role="status"></p><a href="/docs">Swagger</a></header>
+  <form id="chat">
+    <fieldset>
+      <label>답변 모드<select id="mode"><option value="normal">일반</option><option value="tools">도구</option></select></label>
+      <label>법령 범위<select id="law"><option value="">전체 법령</option></select></label>
+      <label>스냅샷<select id="snapshot"><option value="">기본 판본</option></select></label>
+      <label>최소 유사도<input id="similarity" type="number" inputmode="decimal" min="0" max="1" step="0.01" placeholder="미적용"></label>
+    </fieldset>
+    <label class="prompt">질문<textarea id="question" maxlength="800" required placeholder="예시  묵시적 갱신 뒤 해지 통지는 언제 효력이 생기나요?"></textarea></label>
+    <div class="actions"><button id="send">질문 보내기</button><button type="button" id="sync" class="secondary" hidden>오프라인 색인 준비</button></div>
+    <div id="feedback" role="status" aria-live="polite"></div>
+  </form>
+  <section id="replies" aria-label="질문과 응답" aria-live="polite"></section>
+</main>
+<script>
+const byId = (id) => document.getElementById(id);
+const feedback = byId('feedback');
+const labels = {
+  answered:'답변', partial_evidence:'일부 근거 확인', insufficient_evidence:'근거 부족',
+  no_tool_call:'도구 호출 없음', offline_preview:'오프라인 검색 미리보기'
+};
+let offline = false;
+
+async function api(path, body) {
+  const options = body === undefined ? {} : {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+  };
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok || !data.success) throw new Error(data.message || '요청을 처리할 수 없습니다.');
+  return data.data;
+}
+function add(tag, text, parent, className) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  parent.append(node);
+  return node;
+}
+function option(select, value) {
+  const node = new Option(value, value);
+  select.add(node);
+}
+function show(question, mode, result, error) {
+  const box = document.createElement('article');
+  if (error) box.className = 'error';
+  add('h2', question, box);
+  add('div', mode + ' · ' + (labels[result.status] || '요청 오류'), box, 'status');
+  add('p', result.answer, box);
+  if (result.tool_calls) add('div', '검색 도구 실행 ' + result.tool_calls.length + '회', box, 'status');
+  if (result.sources?.length) {
+    add('div', offline ? '오프라인 검색 근거' : '공식 출처', box, 'status');
+    const list = add('ul', '', box);
+    for (const source of result.sources) {
+      const text = (source.citation_number ? '[' + source.citation_number + '] ' : '') +
+        source.law_name + ' ' + source.article + ' · 시행판본 ' + source.effective_on;
+      const item = add('li', '', list);
+      const url = new URL(source.source_url);
+      if (url.protocol === 'https:' && url.hostname === 'www.law.go.kr') {
+        const link = add('a', text, item);
+        link.href = url.href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+      } else {
+        item.textContent = text;
+      }
+    }
+  }
+  byId('replies').prepend(box);
+}
+
+api('/health').then((health) => {
+  offline = !health.external_calls_enabled;
+  byId('server').textContent = (offline ? '오프라인' : '실연동') + ' · ' + health.as_of;
+  byId('sync').hidden = !offline;
+  for (const law of health.law_names) option(byId('law'), law);
+  option(byId('snapshot'), health.as_of);
+}).catch((error) => { byId('server').textContent = error.message; });
+
+byId('sync').addEventListener('click', async () => {
+  const button = byId('sync');
+  button.disabled = true;
+  feedback.textContent = '오프라인 색인을 준비하고 있습니다.';
+  try {
+    const result = await api('/v1/laws/sync', {});
+    feedback.textContent = '오프라인 색인 ' + result.total_chunks + '개 준비 완료';
+  } catch (error) {
+    feedback.textContent = error.message;
+  } finally { button.disabled = false; }
+});
+
+byId('chat').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const question = byId('question').value.trim();
+  if (!question) return;
+  const tool = byId('mode').value === 'tools';
+  const mode = tool ? '도구' : '일반';
+  const body = {question};
+  if (byId('law').value) body.law_name = byId('law').value;
+  if (byId('snapshot').value) body.snapshot = byId('snapshot').value;
+  if (byId('similarity').value !== '') body.min_similarity = Number(byId('similarity').value);
+
+  byId('send').disabled = true;
+  feedback.textContent = '공식 법령 근거를 찾고 있습니다.';
+  try {
+    const result = await api(tool ? '/v1/chatbot/ask/tools' : '/v1/chatbot/ask', body);
+    if (result.status === 'offline_preview') {
+      const {question:query, ...scope} = body;
+      const preview = await api('/v1/laws/search', {query, ...scope});
+      result.sources = preview.items;
+    }
+    show(question, mode, result, false);
+    feedback.textContent = '';
+  } catch (error) {
+    show(question, mode, {answer:error.message}, true);
+    feedback.textContent = '';
+  } finally { byId('send').disabled = false; }
+});
+</script>
+</body>
+</html>

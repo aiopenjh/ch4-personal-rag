@@ -27,7 +27,7 @@ uv run --no-sync python -B -X utf8 -m src.law_eval
 uv run --no-sync python -B -m uvicorn src.main:app --host 127.0.0.1 --port 8520
 ```
 
-[Swagger](http://127.0.0.1:8520/docs)에서 요청을 보낼 수 있다. 오프라인 모드에서는 같은 공개 스냅샷을 메모리에 색인해 검색·형식을 확인한다. 채팅 응답은 `offline_preview`, RAGAS 지표는 `null`이며 실연동에서만 답변과 점수를 만든다.
+[로컬 채팅](http://127.0.0.1:8520/)에서 **오프라인 색인 준비 → 일반 모드 → 질문 보내기** 순으로 검색과 공식 출처를 확인한다. [Swagger](http://127.0.0.1:8520/docs)에서는 `POST /v1/laws/sync`에 `{}`를 보낸 뒤 `POST /v1/laws/search`를 실행한다. 오프라인 모드는 공개 스냅샷을 메모리에 색인한다. 생성 응답은 `offline_preview`, 평가 지표는 `null`이다. 도구 모드는 실연동에서 실행할 수 있다.
 
 ### 개인 DB 및 모델 연동
 
@@ -35,10 +35,17 @@ uv run --no-sync python -B -m uvicorn src.main:app --host 127.0.0.1 --port 8520
 uv sync --locked --extra law-eval
 $env:CH4_EXECUTION = 'live'
 $env:CH4_DATABASE_URL = Read-Host -MaskInput 'CH4 전용 PostgreSQL 접속 URL'
+$env:CH4_CHAT_CLASS = 'langchain_openai:ChatOpenAI'
+$env:CH4_CHAT_MODEL = 'gpt-6-luna'
+$env:CH4_EMBEDDING_CLASS = 'langchain_openai:OpenAIEmbeddings'
+$env:CH4_EMBEDDING_MODEL = 'text-embedding-3-small'
+$env:OPENAI_API_KEY = Read-Host -MaskInput '본인 실행 환경의 모델 API 키'
 uv run --no-sync python -B -m uvicorn src.main:app --host 127.0.0.1 --port 8520
 ```
 
-CH4 전용 로컬 PostgreSQL `127.0.0.1:5544/ch4_personal`에 `vector` 확장이 필요하다. 같은 터미널에 `CH4_CHAT_CLASS`·`CH4_EMBEDDING_CLASS`를 설치된 LangChain 구현체의 `package.module:Class`로, `CH4_EMBEDDING_MODEL`을 호환되는 1,536차원 모델 이름으로 지정한다. 드라이버 인증은 로컬 실행 환경에서 관리한다. 기본 채팅 모델 **`gpt-6-luna`**를 실측에도 사용했다. 발제의 `gpt-5-mini` 조합은 과거 HTTP 403이었고 이번에 재시도하지 않았다. 법령 스냅샷·청킹·임베딩 지문별로 별도 컬렉션을 사용한다.
+CH4 전용 로컬 PostgreSQL `127.0.0.1:5544/ch4_personal`에 `vector` 확장이 필요하다. 접속 URL은 본인 설정의 `postgresql://사용자:비밀번호@127.0.0.1:5544/ch4_personal` 형식이다. 이 명령은 실측에 사용한 `gpt-6-luna`와 1,536차원 임베딩 설정이다. 환경에서 `CH4_EXECUTION=live`를 지정하면 앱이 프로젝트의 로컬 `.env`도 읽고, 이미 설정된 환경변수를 우선한다. 인증값과 접속 URL은 본인 로컬 환경에 둔다.
+
+새 개인 DB에서는 사용할 스키마를 준비한 뒤 `POST /v1/laws/sync`를 한 번 실행한다. 별도 스키마에 만들어 둔 색인을 재사용하려면 서버 실행 전에 본인 스키마가 포함된 `PGOPTIONS`를 설정한다. 법령 스냅샷·청킹·임베딩 지문별로 컬렉션이 구분된다. 저장 평가 API를 확인하려면 본인 실측 파일을 `CH4_EVAL_RESULT_PATH`로 지정한다.
 
 ### 실제 요청 예시
 
@@ -63,6 +70,23 @@ Invoke-CH4Post '/v1/laws/activity' @{ question = '조금 전에 물어본 주거
 챗봇의 `hybrid_rerank`는 질문의 필수 요구를 최대 네 항목으로 나눈다. 기존 검색 후보에 항목별 BM25 근거와 공식 조문이 위임·인용한 연결 조문을 추가한다. 재정렬에서 필수 항목별 근거를 먼저 배치해 상위 5개로 답한다. 일부만 확인되면 `partial_evidence`와 `missing_requirements`를 반환하고, 확인된 답에만 출처를 붙인다. 전부 확인되지 않으면 `insufficient_evidence`와 빈 `sources`를 반환한다. 색인 준비 부족과 모델 오류는 HTTP 오류로 구분한다. `vector_only`는 비교 대조군으로 기존 경로를 따른다.
 
 실측에서는 같은 합성 질문에 묵시적 갱신·해지 이력을 주면 **주택임대차보호법 제6조의2**, 신고 금액·기한 이력을 주면 **부동산 거래신고 등에 관한 법률 제6조의2**가 각각 1위였다. 두 응답 모두 키워드·시맨틱 질의를 반환하는 경로를 실행했다.
+
+### 법령 범위와 최소 유사도
+
+`/v1/laws/search`, `/v1/chatbot/ask`, `/v1/chatbot/ask/tools`에 `law_name`, `snapshot`(예 `2026-11-28`), `min_similarity`(0~1)를 선택해서 전달할 수 있다. PGVector는 JSONB의 판본 지문과 지정 법령명으로 벡터 정렬 전에 범위를 제한한다. 최소 유사도를 명시하면 해당 범위의 벡터 후보 20개에서 코사인 유사도(`1 - distance`)가 기준 이상인 청크만 이후 BM25·정확 조문·연결 조문·재정렬 후보로 남긴다. 이 조건은 도구 모드가 검색어를 다시 만들 때도 적용된다. 모르는 법령명과 보유하지 않은 스냅샷은 422로 반환한다. 골든 평가는 이 옵션을 요청하지 않는 기존 경로로 유지한다.
+
+Swagger의 `POST /v1/laws/search`에서 다음 요청을 실행해 보류를 확인할 수 있다.
+
+```json
+{
+  "query": "광학 망원경 초점을 맞추는 방법은 무엇인가요?",
+  "law_name": "주택임대차보호법",
+  "snapshot": "2026-11-28",
+  "min_similarity": 0.6
+}
+```
+
+실연동 Swagger의 위 요청은 HTTP 200, `status=insufficient_evidence`, `items=[]`를 반환했다. `/v1/laws/activity`는 각 추천 조문에 `related_question`, `reason`, 검증된 공식 청크에서 가져온 `evidence_line`과 출처를 붙인다. 실측에서는 이전 임대차 신고 기한 질문과 [부동산 거래신고 등에 관한 법률 제6조의2](https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=259641&ancYnChk=0&efYd=20240517#J6:2)를 연결했고, 응답의 한 줄이 실제 청크 본문에 있는지 확인했다.
 
 ## 법령 검색 도구 실습 API
 
@@ -167,6 +191,17 @@ RAGAS 0.4.4로 **9문항 × 2모드 × 4지표 = 72/72개**를 측정했다. 결
 
 ## 실제 HTTP 증빙
 
+2026-11-28 실연동 확인에서 `127.0.0.1:8520`의 일반 답변, 무관 질문 보류, 법령·스냅샷 범위, 도구 호출과 인용, 질문 기록 근거 및 평가 API를 검사했다. 브라우저 채팅에서 일반 모드의 보류와 도구 모드의 호출 1회·공식 출처를 확인했다. Swagger에서는 위 필터 요청의 빈 결과를 재현했다.
+
+| 검사 | 실제 결과 |
+| --- | --- |
+| 법령 범위 및 임계치 | 지정 법령만 검색된 사례 2건, 미보유 스냅샷 422, 무관 답변 `insufficient_evidence`와 빈 출처 |
+| 일반 답변 / 도구 답변 | 각각 공식 제6조의2 인용. 단일 호출 관측 6.62초 / 4.78초 |
+| 질문 기록 | 연결 질문·적합 이유·공식 한 줄을 반환. 단일 호출 관측 10.82초 |
+| 평가 | `dataset`, 두 `run`, `regression` 모두 200. 저장된 9문항 결과와 일치 |
+
+이번 확인은 동작 검증이다. 응답 시간은 각 요청의 단일 관측값이다. 필터를 적용한 전체 골든 품질·속도는 별도 비교가 필요하며 위의 기존 재평가에 기록된 충실도 하락과 지연 수치를 보존했다. 민감정보를 제외한 최신 실행 결과는 로컬 `evidence/law_chat_live_check.json`에 저장했다.
+
 기준선의 실제 localhost 응답에서 검증 필드만 발췌한 화면이다. [32초 시연 재생본](docs/law-proof/law-demo.mp4)은 같은 응답을 과제 순서로 보여 준다. 필수 항목 기반 개선 후의 전체 평가는 위 재평가 결과에 별도로 기록한다.
 
 <details>
@@ -203,7 +238,7 @@ RAGAS 0.4.4로 **9문항 × 2모드 × 4지표 = 72/72개**를 측정했다. 결
 uv run --no-sync python -B -m unittest discover -s tests -q
 ```
 
-법령 전용 제출본의 기본 오프라인 기동에서 실제 localhost HTTP 19건을 확인했다. 이번 변경의 단위 테스트 12건과 개발·평가 HTTP는 별도로 확인했다. 실행 화면은 기준선의 저장된 실연동 결과다.
+최신 단위 테스트 21건이 통과했다. 새 환경에 기본 의존성만 잠금 설치하고 키 없이 실제 localhost에서 화면·1,241청크 메모리 색인·공식 출처 검색·도구 모드 503을 확인했다. 로컬 기록은 `evidence/law_chat_keyless_check.json`에 있다. 기준선 증빙 화면은 위 실연동 기록과 함께 보존했다.
 
 - `src/main.py`, `shared/services/law.py`에서 개인 법령 API와 검색을 실행한다.
 - `src/fetch_housing_laws.py`, `data/`는 공개 판본 수집과 법령 골든 QA를 담는다.
