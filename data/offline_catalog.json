@@ -1,0 +1,42 @@
+[
+  {
+    "product_id": "SYN-C01",
+    "name": "[가상] 주거 상담 안내",
+    "model_code": "HOME-ADV-001",
+    "category": "상담",
+    "price": 10000,
+    "description": "상담 예약과 준비 서류를 안내하는 가상 학습 서비스",
+    "spec": "모의 상담 1회 / 예약 안내",
+    "fictional": true
+  },
+  {
+    "product_id": "SYN-C02",
+    "name": "[가상] 시설 점검 안내",
+    "model_code": "HOME-FAC-001",
+    "category": "시설",
+    "price": 20000,
+    "description": "시설 점검표 작성 순서를 안내하는 가상 학습 서비스",
+    "spec": "모의 점검 1회 / 점검표 안내",
+    "fictional": true
+  },
+  {
+    "product_id": "SYN-C03",
+    "name": "[가상] 입주 서류 안내",
+    "model_code": "HOME-DOC-001",
+    "category": "서류",
+    "price": 15000,
+    "description": "입주용 모의 서류 목록을 확인하는 가상 학습 서비스",
+    "spec": "가상 서류 3종 / 접수 안내",
+    "fictional": true
+  },
+  {
+    "product_id": "SYN-C04",
+    "name": "[가상] 상담 심화 안내",
+    "model_code": "HOME-ADV-002",
+    "category": "상담",
+    "price": 30000,
+    "description": "상담 기록과 추가 질문을 정리하는 가상 학습 서비스",
+    "spec": "모의 상담 2회 / 질문 정리",
+    "fictional": true
+  }
+]

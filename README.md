@@ -1,0 +1,113 @@
+# CH4 개인 과제 · 주거 RAG와 상품 검색 평가
+
+CH4의 공통 API, 문서 챗봇, 상품 추천, RAG 평가를 하나의 개인 작업본에서 검증한다. **FastAPI는 가상 주거 자료로 요청·응답을 확인하는 오프라인 앱**이다. **공식 상품 1,000건의 검색과 RAGAS 실측은 별도 CLI**에서 실행한다. 골든 QA 9문항을 두 검색 방식으로 비교했고, 실제 평가를 HTTP API에 연결하는 작업은 남아 있다. [공식 CH4 안내](https://app.notion.com/p/466578ecea3183a9a4ed01401f4b237d) · [상세 발제](https://app.notion.com/p/819578ecea31828889ba016e95d7b7e2)
+
+주제 재사용만 확인됐고 세부 요건을 주거 자료로 대체할 수 있는지는 미확인이다. 상품 평가는 튜터의 카탈로그와 이 개인 과제에서 만든 골든 QA를 사용했다.
+
+## 발제 체크리스트
+
+| 과제 | 구현·검증 범위 | 실측·실행 증빙 | 미완료 |
+| --- | --- | --- | --- |
+| 1. FastAPI 공통 인프라 | `lifespan`, `APIResponse`, 표준 400·422·500 응답, 공통 인터페이스 | 메모리 백엔드로 ASGI·로컬 HTTP 확인 | 공통 앱의 실제 PGVector·모델 초기화와 제출용 `lifespan`·422 캡처 |
+| 2. 문서 챗봇 | 청킹 미리보기, 해시 기반 증분 적재, 부서·검색 임계치, 구조화 인용과 근거 부족 처리 | 가상 문서의 재적재 스킵, 오래된 청크 제거, 출처 검증을 오프라인에서 확인 | 실제 DB에서의 증분·필터 검증, 실제 LLM 구조화 응답과 원문 출처 증빙 |
+| 3. 활동로그 상품 추천 | 모델코드 토큰화, BM25·벡터의 RRF 결합, 활동로그의 키워드·시맨틱 질의와 규칙 기반 추천 예제 | 평가 CLI가 공식 상품 1,000건의 PGVector 색인, BM25 검색과 LLM 재정렬을 사용 | 공식 카탈로그 동기화·모델코드 1위 검색·활동로그 기반 개인화 추천을 실제 HTTP로 검증하고 증빙 |
+| 4. RAGAS 평가·회귀 | 골든 QA 9문항, 동일 문항의 두 모드 상위 5개·답변 수집, 지표별 실패 진단과 회귀 판정 | CLI에서 RAGAS 4지표 72개, 결측 0건, 평균 지표 기준 회귀 통과 | `/v1/evaluations/dataset`, `/run`, `/regression`의 실제 데이터·평가기 연결과 실행 캡처 |
+
+위 표는 현재 상태다. 기존 문서는 오프라인 준비 시점의 결정과 검증 기록을 보존한다. 제출용 README 캡처·시연 영상, 재현 환경 점검, 이해도 검토는 남아 있다.
+
+## 사전 요구사항
+
+- 공통 실행에는 Python 3.13 이상과 `uv`를 사용한다. 명령은 프로젝트 루트에서 실행한다. Windows 예시는 PowerShell 7 기준이다.
+- 오프라인 FastAPI에는 DB와 API 키가 필요 없다. 문서와 상품은 메모리 저장소와 128차원 해시 벡터를 사용하며 서버를 다시 시작하면 색인이 초기화된다.
+- 실측 CLI에는 `catalog-eval` 추가 의존성, `vector` 확장이 설치된 전용 로컬 PostgreSQL `ch4_personal`, OpenAI 키가 필요하다. 확인한 포트는 `127.0.0.1:5544`이고, 접속 URL은 `postgresql://<user>:<password>@127.0.0.1:5544/ch4_personal` 형식이다. CLI가 사용하는 상품 테이블은 `ch4_personal_catalog_v1`이다.
+
+## FastAPI 실행 및 Swagger 확인
+
+```powershell
+uv sync
+uv run --no-sync python -B -m uvicorn src.main:app --host 127.0.0.1 --port 8520
+```
+
+[Swagger UI](http://127.0.0.1:8520/docs)에서 챗봇·추천·평가의 9개 API 경로를 확인한다. 서버가 실행 중인 상태에서 다른 터미널로 다음 요청을 보낸다.
+
+```powershell
+$base = 'http://127.0.0.1:8520'
+Invoke-RestMethod "$base/health"
+Invoke-RestMethod -Method Post "$base/v1/chatbot/documents/index" -ContentType 'application/json' -Body '{}'
+Invoke-RestMethod -Method Post "$base/v1/chatbot/documents/index" -ContentType 'application/json' -Body '{}'
+Invoke-RestMethod -Method Post "$base/v1/recommend/catalog/sync" -ContentType 'application/json' -Body '{}'
+Invoke-RestMethod "$base/v1/evaluations/dataset"
+```
+
+두 번째 문서 적재의 `indexed_chunks`는 0이고 기존 청크 수가 `skipped_chunks`에 표시된다. 표준 422 응답은 Swagger의 `POST /v1/chatbot/ask`에 `{"question":"","department":"상담팀"}`을 보내 확인한다.
+
+`GET /v1/evaluations/dataset`은 가상 QA 4문항을 반환한다. `POST /v1/evaluations/run`은 오프라인 수집만 지원하고 지표는 `null`, 상태는 `not_measured`다. `collect_only=false` 요청은 `503 RAGAS_NOT_CONFIGURED`로 응답한다. 회귀 API는 `synthetic_local_test`로 표시한 입력에 대해 계산 규칙을 검증한다. 부서 필터는 문서 메타데이터에 적용한다.
+
+## 공식 상품 골든 QA 재현
+
+[튜터 상품 카탈로그](https://github.com/yonggyo1125/rag_practice/blob/f050442e4a804dddbebdfd47fcc66a75c5343a72/rag-enterprise-api/data/korean_products.json)의 상품 1,000건을 사용한다. 카탈로그 Git blob SHA는 `539b5b58697c9ea7634a0291017bd65243e18599`다. 골든 QA는 모델코드 정확 매칭, 단일 상품 질의, 상품 간 비교 각 3문항이다. 사전 확인은 상품 ID·모델명·정답의 수치나 사양을 원본과 대조한다. [카탈로그](data/korean_products.json) · [골든 QA](data/catalog_golden_qa.json)
+
+```powershell
+uv sync --extra catalog-eval
+uv run --no-sync python -B -X utf8 -m src.catalog_eval
+```
+
+두 번째 명령은 DB·모델 호출 없이 1,000건과 QA 9문항을 확인한다. 실제 평가에서는 `gpt-6-luna`와 `text-embedding-3-small`을 기본으로 사용한다. `CH4_CHAT_MODEL`, `CH4_EMBEDDING_MODEL`을 지정하면 비교 조건이 달라지므로, 아래 결과를 재현할 때는 기본 모델을 유지한다.
+
+실측은 DB·모델을 사용한다. 전용 PowerShell 터미널에서 접속 URL과 키를 환경변수로 주입한다. 저장된 결과를 보존하기 위해 재현 명령은 별도 파일에 출력한다.
+
+```powershell
+$env:CH4_DATABASE_URL = Read-Host -MaskInput 'CH4 전용 PostgreSQL 접속 URL'
+$env:OPENAI_API_KEY = Read-Host -MaskInput 'OpenAI API 키'
+try {
+    # 전체 평가에 앞서 별도 스모크가 필요한 경우에만 실행
+    # uv run --no-sync python -B -X utf8 -m src.catalog_eval --execute --limit 1 --output evidence/catalog_eval_smoke_repro.json
+    uv run --no-sync python -B -X utf8 -m src.catalog_eval --execute --output evidence/catalog_eval_repro.json
+} finally {
+    Remove-Item Env:CH4_DATABASE_URL, Env:OPENAI_API_KEY -ErrorAction SilentlyContinue
+}
+```
+
+CLI는 처음 적재할 때 상품을 최대 100건씩 처리하고, 동일한 모델·데이터 지문의 상품은 건너뛴다. 이번 실측의 두 동기화 모두 기존 1,000건을 재사용했다. `vector_only`는 PGVector 코사인 검색 상위 5개를, `hybrid_rerank`는 BM25·PGVector 순위를 가중 RRF로 결합하고 LLM이 재정렬한 상위 5개를 답변에 사용한다. RAGAS에는 실제 답변과 동일한 순서로 문맥을 전달한다. 골든 답변은 생성 입력에서 제외하고 RAGAS의 기준 답변에만 사용한다.
+
+## 실측 결과
+
+2026-11-28 전체 실행의 실측값이다. **9문항 × 2모드 × 4지표 = 72개**, 결측 0건이다. 두 모드에서 네 지표를 모두 측정한 동일 문항의 평균을 비교한다. 결측은 JSON에서 `null`, 표에서 빈 칸으로 표시하며 전체 문항이 완결되지 않으면 최종 차이와 회귀 판정을 비운다.
+
+| RAGAS 0.4.4 지표 · 9문항 평균 | `vector_only` | `hybrid_rerank` | 차이 |
+| --- | ---: | ---: | ---: |
+| 맥락 정밀도 (`context_precision`) | 0.4875 | 0.9690 | +0.4815 |
+| 맥락 재현율 (`context_recall`) | 0.6111 | 1.0000 | +0.3889 |
+| 답변 충실도 (`faithfulness`) | 0.9778 | 0.9778 | 0.0000 |
+| 답변 관련성 (`answer_relevancy`) | 0.3120 | 0.7034 | +0.3914 |
+
+- **검색 순위** · 정답 상품을 모두 상위 5개에서 찾은 질문은 **4/9 → 9/9**였다. 정답 상품 단위로는 **7/12 → 12/12**다. 벡터 단독은 `CAT-05/06`의 유일한 정답 상품과 `CAT-07/08/09`의 비교 대상 한 개씩을 놓쳤다.
+- **회귀 및 한계** · 모든 평균 지표가 유지되거나 개선돼 CLI의 `regression_passed`는 `true`다. 문항별로 `CAT-02`의 답변 관련성과 `CAT-08`의 충실도는 하락했다. `CAT-08`의 답변 수치는 주입 문맥과 일치했으며 세부 감점 사유는 확인되지 않았다. 골든 QA 9문항에 대한 단일 실행 결과다.
+- **증빙** · 전체 실측 JSON에 질문별 상위 5개 ID와 순위, 실제 답변과 문맥, 지표, 차이, 실패 진단을 보존했다. 한 문항 예비 검증은 전체 점수에서 제외했다.
+
+## 기존 검증 재현
+
+```powershell
+uv run --no-sync python -B -X utf8 -m tests.test_offline
+uv run --no-sync python -B -X utf8 -m unittest tests.test_catalog_eval -v
+```
+
+- 오프라인 ASGI **20/20**, 실제 localhost HTTP **14/14**, 카탈로그 평가 단위 테스트 **4/4**를 확인했다. HTTP 검증에는 정상 응답, 표준 422, 증분 재호출, 출처, 추천과 오프라인 평가·회귀가 포함된다. 합성 상품 1,000개 배치·재호출 스킵은 오프라인 알고리즘 검증 기록이다.
+- 개인 리라이트 사본 가드 **3/3**은 `local_reference/personal_rewrite`에서 기존 Python으로 `python -B -m unittest test_query_experiments -v`를 실행해 확인했다.
+
+## 디렉터리 구조
+
+```text
+src/main.py                  오프라인 FastAPI 진입점과 lifespan
+src/catalog_eval.py          공식 상품 PGVector·RAGAS 평가 CLI
+shared/core/                 공통 설정, API 응답, 예외, 오프라인 팩토리
+shared/models.py             문서·상품·활동로그·평가 데이터 계약
+shared/services/             청킹·증분·검색·인용·추천·회귀 로직
+data/                        공식 상품 1,000건과 골든 QA 9문항, 오프라인 가상 자료
+tests/                       오프라인 API와 카탈로그 평가 검증
+docs/                        공식 요건 대조와 기존 실행·증빙 계획
+evidence/                    실측·스모크·실행 로그 · 로컬 보존
+local_reference/             개인 백업 참고 사본 · 로컬 보존
+```
+
+`evidence/`, `local_reference/`, `.env`는 `.gitignore`에 등록돼 있다. 로컬의 원본 실행 기록은 저장소에 포함하지 않는다. 제출용 증빙은 검토 후 별도로 준비한다.

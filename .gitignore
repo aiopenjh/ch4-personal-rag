@@ -1,0 +1,10 @@
+.env
+.env.*
+.venv/
+__pycache__/
+*.pyc
+evidence/
+local_reference/
+out/
+results/
+*.local.json

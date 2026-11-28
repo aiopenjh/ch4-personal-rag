@@ -1,0 +1,39 @@
+[
+  {
+    "id": "SYN-Q01",
+    "type": "exact_keyword",
+    "question": "HOME-ADV-001 안내를 찾아줘",
+    "reference": "주거 상담 안내",
+    "required_ids": [
+      "SYN-C01"
+    ]
+  },
+  {
+    "id": "SYN-Q02",
+    "type": "single_hop",
+    "question": "시설 점검표 작성 안내가 필요해",
+    "reference": "시설 점검 안내",
+    "required_ids": [
+      "SYN-C02"
+    ]
+  },
+  {
+    "id": "SYN-Q03",
+    "type": "single_hop",
+    "question": "입주 서류 목록 접수 안내",
+    "reference": "입주 서류 안내",
+    "required_ids": [
+      "SYN-C03"
+    ]
+  },
+  {
+    "id": "SYN-Q04",
+    "type": "multi_hop",
+    "question": "상담 예약 안내와 시설 점검표 안내를 각각 찾아줘",
+    "reference": "상담 예약 안내와 시설 점검 안내",
+    "required_ids": [
+      "SYN-C01",
+      "SYN-C02"
+    ]
+  }
+]

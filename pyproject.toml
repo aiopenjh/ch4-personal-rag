@@ -1,0 +1,27 @@
+[project]
+name = "ch4-personal-housing-rag"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi==0.165.0",
+    "pydantic==2.14.4",
+    "langchain-core==1.8.4",
+    "langchain-text-splitters==1.1.3",
+    "rank-bm25==0.2.2",
+    "numpy==2.5.5",
+    "httpx==0.28.1",
+    "uvicorn==0.54.0",
+]
+
+[project.optional-dependencies]
+catalog-eval = [
+    "ragas==0.4.4",
+    "datasets==5.2.0",
+    "langchain-openai==1.8.5",
+    "openai==3.3.0",
+    "psycopg[binary]==3.3.9",
+    "python-dotenv==1.2.4",
+]
+
+[tool.uv]
+package = false
