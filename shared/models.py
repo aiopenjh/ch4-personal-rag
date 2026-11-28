@@ -58,6 +58,34 @@ class RerankOutput(RequestModel):
     candidate_indices: list[int]
 
 
+class AnswerRequirement(RequestModel):
+    requirement: Annotated[str, Field(min_length=1, max_length=200)]
+    search_query: Annotated[str, Field(min_length=1, max_length=300)]
+
+
+class AnswerPlan(RequestModel):
+    requirements: list[AnswerRequirement] = Field(min_length=1, max_length=4)
+
+
+class RequirementEvidence(RequestModel):
+    requirement_number: Annotated[int, Field(ge=1)]
+    candidate_numbers: list[Annotated[int, Field(ge=1)]] = Field(max_length=2)
+
+
+class EvidenceRanking(RequestModel):
+    matches: list[RequirementEvidence] = Field(max_length=4)
+
+
+class AnswerPart(RequestModel):
+    requirement_number: Annotated[int, Field(ge=1)]
+    text: Annotated[str, Field(min_length=1, max_length=650)]
+    cited_numbers: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=5)
+
+
+class GroundedAnswer(RequestModel):
+    parts: list[AnswerPart] = Field(max_length=4)
+
+
 class EvaluationRequest(RequestModel):
     mode: EvalMode = "vector_only"
     collect_only: bool = True

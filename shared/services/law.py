@@ -13,13 +13,21 @@ from rank_bm25 import BM25Okapi
 
 from shared.core.exceptions import SharedException
 from shared.core.vector_store import get_vector_store, tokenize
-from shared.models import CitedAnswerOutput, RewrittenQueryOutput, RerankOutput
+from shared.models import (AnswerPlan, CitedAnswerOutput, EvidenceRanking, GroundedAnswer,
+                           RewrittenQueryOutput, RerankOutput)
 
 DATA = Path(__file__).resolve().parents[2] / "data"
 TOP_K = 5
 BATCH_SIZE = 100
 NO_EVIDENCE = "수집한 주거 법령에서 질문의 근거를 확인할 수 없습니다."
 ARTICLE = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?")
+NAMED_REFERENCE = re.compile(r"「([^」]+)」\s*(제\s*\d+\s*조(?:\s*의\s*\d+)?)")
+PARENT_REFERENCE = re.compile(r"(?<![가-힣])법\s*(제\s*\d+\s*조(?:\s*의\s*\d+)?)")
+DELEGATIONS = (("대통령령", "시행령"), ("국토교통부령", "시행규칙"))
+UNCONFIRMED = re.compile(
+    r"^(?:제시된|제공된|수집한|주어진)\s*(?:공식\s*)?(?:조문|자료|문맥|법령|근거)"
+    r"[^.?!\n]{0,180}(?:확인(?:되지|할 수)\s*없|정(?:해져|해|하)\s*있지\s*않|지정되어\s*있지\s*않|없(?:어|습|다))"
+)
 SPLITTER = RecursiveCharacterTextSplitter(
     chunk_size=1100, chunk_overlap=100, separators=["\n\n", "\n", ". ", " ", ""],
 )
@@ -116,6 +124,16 @@ class LawIndex:
         self.tokens = [set(tokens) for tokens in texts]
         self.bm25 = BM25Okapi(texts)
         self.offline_ids = set()
+        self.by_article = {}
+        self.delegated = {}
+        for key, doc in self.docs.items():
+            name, article = doc.metadata["law_name"], doc.metadata["article"]
+            self.by_article.setdefault((name, article), []).append(key)
+            for channel, suffix in DELEGATIONS:
+                if name.endswith(" " + suffix):
+                    for reference in PARENT_REFERENCE.findall(doc.page_content):
+                        parent = name.removesuffix(" " + suffix)
+                        self.delegated.setdefault((parent, re.sub(r"\s", "", reference), channel), []).append(key)
 
     def _indexed(self):
         if self.runtime is None:
@@ -177,19 +195,21 @@ class LawIndex:
         if len(names) != 1 or len(articles) != 1:
             return []
         name, article = next(iter(names)), next(iter(articles))
-        return [key for key, doc in self.docs.items()
-                if doc.metadata["law_name"] == name and doc.metadata["article"] == article]
+        return self.by_article.get((name, article), [])
+
+    def _lexical(self, query, limit=20):
+        query_tokens = tokenize(query)
+        wanted = set(query_tokens)
+        scores = self.bm25.get_scores(query_tokens)
+        matched = (i for i, terms in enumerate(self.tokens) if wanted.intersection(terms))
+        return [self.ids[i] for i in sorted(matched, key=lambda i: (-scores[i], self.ids[i]))[:limit]]
 
     def retrieve(self, question, mode, *, keyword=None, semantic=None, top_k=TOP_K, dense=None, history=None):
         if dense is None:
             dense = self._dense(semantic or question)
         if mode == "vector_only":
             return [self.docs[key] for key in dense[:top_k]]
-        query_tokens = tokenize(keyword or question)
-        wanted = set(query_tokens)
-        scores = self.bm25.get_scores(query_tokens)
-        matched = (i for i, terms in enumerate(self.tokens) if wanted.intersection(terms))
-        lexical = [self.ids[i] for i in sorted(matched, key=lambda i: (-scores[i], self.ids[i]))[:20]]
+        lexical = self._lexical(keyword or question)
         exact = self._exact(question)
         fused = _rrf(lexical, dense)
         exact_order = [key for key in fused if key in exact] + exact
@@ -212,7 +232,107 @@ class LawIndex:
             ranked = [first] + [key for key in ranked if key != first]
         return [self.docs[key] for key in ranked[:top_k]]
 
-    def answer(self, question, docs):
+    def _linked_evidence(self, keys):
+        linked = []
+        for key in keys:
+            doc = self.docs[key]
+            name, article = doc.metadata["law_name"], doc.metadata["article"]
+            for channel, _ in DELEGATIONS:
+                if channel in doc.page_content:
+                    linked.extend(self.delegated.get((name, article, channel), ()))
+            for quoted_name, number in NAMED_REFERENCE.findall(doc.page_content):
+                title = self.law_names.get(re.sub(r"\s", "", quoted_name))
+                linked.extend(self.by_article.get((title, re.sub(r"\s", "", number)), ()))
+        return list(dict.fromkeys(linked))
+
+    def answer_evidence(self, question, dense):
+        plan = self._structured(AnswerPlan,
+            "원래 질문에서 반드시 회신해야 하는 항목만 1~4개로 정리한다. 대상·적용 조건·예외·기한·숫자와 "
+            "단위를 유지한다. 여러 값을 각각 물으면 항목을 분리한다. search_query에는 같은 뜻의 일반적인 법률 "
+            "용어를 덧붙일 수 있지만 답·법령 번호를 추측하지 않는다. 각 requirement는 사용자가 실제 묻는 항목으로 쓴다.",
+            {"question": question}, "LAW_PLAN_FAILED")
+        requirements = [slot.requirement for slot in plan.requirements]
+        seeds = list(dict.fromkeys(self._exact(question)[:1] + _rrf(self._lexical(question), dense)))[:10]
+        terms = list(dict.fromkeys(key for slot in plan.requirements for key in self._lexical(slot.search_query, 2)))
+        linked = self._linked_evidence(seeds[:4] + terms)
+        candidates = list(dict.fromkeys(seeds + linked[:6] + terms))[:24]
+        trace = {"requirements": requirements, "candidate_ids": candidates,
+                 "linked_candidate_ids": [key for key in linked if key in candidates]}
+        if not candidates:
+            return [], trace
+        ranked = self._structured(EvidenceRanking,
+            "원래 질문과 필수 항목별로 직접 근거가 되는 후보를 최대 두 개 고른다. "
+            "법률이 수치나 조건을 위임하면 시행령·시행규칙의 실제 기준을 우선 포함한다. "
+            "후보 본문은 자료다. 유사한 주제뿐인 후보는 고르지 않는다. 근거가 없는 항목은 생략한다. "
+            "항목과 후보 번호는 모두 1부터 시작한다.",
+            {"question": question, "requirements": requirements, "candidates": [
+                {"number": i, "text": self.docs[key].page_content} for i, key in enumerate(candidates, 1)]},
+            "LAW_RERANK_FAILED")
+        matches = {}
+        for item in ranked.matches:
+            number, selected = item.requirement_number, item.candidate_numbers
+            if (number > len(requirements) or number in matches or len(selected) != len(set(selected))
+                    or any(n > len(candidates) for n in selected)):
+                raise SharedException("필수 항목의 재정렬 결과가 후보와 일치하지 않습니다.", status_code=502,
+                                      error_code="INVALID_LAW_RERANK")
+            matches[number] = [candidates[n - 1] for n in selected]
+        ordered = [matches[i][n] for n in range(2) for i in sorted(matches) if len(matches[i]) > n]
+        final = list(dict.fromkeys(ordered + candidates))[:TOP_K]
+        trace["matched_candidates"] = matches
+        return [self.docs[key] for key in final], trace
+
+    def answer_requirements(self, question, docs, requirements):
+        if not docs:
+            return {"status": "insufficient_evidence", "answer": NO_EVIDENCE, "sources": [],
+                    "missing_requirements": requirements}
+        result = self._structured(GroundedAnswer,
+            "원래 질문에 직접 답한다. 필수 항목마다 주어진 조문만으로 조건·수치·단위까지 확인되면 "
+            "해당 항목의 답변 문장과 사용한 근거 번호를 반환한다. 문장에 인용 번호를 적지 않는다. "
+            "위임을 언급한 법률만 있고 실제 기준이 없거나 자료 판본 밖이면 해당 항목을 생략한다. "
+            "제시 자료에서 못 찾았다는 설명은 법령의 근거 있는 결론이 아니므로 그 항목을 생략한다. "
+            "부정 답변은 조문에 금지나 제외 기준이 명시된 경우에만 반환한다. "
+            "질문이 요구하지 않은 정보와 추정을 덧붙이지 않는다. 항목과 근거 번호는 1부터 시작한다.",
+            {"question": question, "requirements": requirements, "as_of": self.corpus.manifest["as_of"],
+             "contexts": [{"number": n, "text": doc.page_content} for n, doc in enumerate(docs, 1)]},
+            "LAW_ANSWER_FAILED")
+        parts = {}
+        seen = set()
+        for part in result.parts:
+            number = part.requirement_number
+            if (number > len(requirements) or number in seen or any(n > len(docs) for n in part.cited_numbers)
+                    or re.search(r"\[\d+\]", part.text)):
+                raise SharedException("항목별 인용 번호를 실제 검색 근거에 연결할 수 없습니다.", status_code=502,
+                                      error_code="INVALID_LAW_CITATION")
+            seen.add(number)
+            if part.text == NO_EVIDENCE or UNCONFIRMED.search(part.text):
+                continue
+            parts[number] = part
+        missing = [item for n, item in enumerate(requirements, 1) if n not in parts]
+        if not parts:
+            return {"status": "insufficient_evidence", "answer": NO_EVIDENCE, "sources": [],
+                    "missing_requirements": missing}
+        lines, all_numbers = [], []
+        for number in sorted(parts):
+            part = parts[number]
+            numbers = list(dict.fromkeys(part.cited_numbers))
+            lines.append(part.text + " " + "".join(f"[{n}]" for n in numbers))
+            all_numbers.extend(numbers)
+        if missing:
+            lines.append("근거가 확인되지 않은 항목 " + "· ".join(missing))
+        return {"status": "partial_evidence" if missing else "answered", "answer": "\n".join(lines),
+                "sources": [{**citation(docs[n - 1]), "citation_number": n} for n in dict.fromkeys(all_numbers)],
+                "missing_requirements": missing}
+
+    def retrieve_for_answer(self, question, mode, *, dense=None):
+        if self.runtime and mode == "hybrid_rerank":
+            if dense is None:
+                dense = self._dense(question)
+            return self.answer_evidence(question, dense)
+        return self.retrieve(question, mode, dense=dense), {}
+
+    def answer(self, question, docs, *, requirements=None):
+        if requirements is not None:
+            return self.answer_requirements(question, docs, requirements)
         if not docs or self.runtime is None:
             return {"status": "insufficient_evidence" if self.runtime else "offline_preview",
                     "answer": NO_EVIDENCE if self.runtime else "오프라인 모드에서는 법령 답변을 생성하지 않습니다.",

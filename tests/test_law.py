@@ -5,7 +5,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from shared.core.exceptions import SharedException
-from shared.models import CitedAnswerOutput
+from shared.models import AnswerPart, CitedAnswerOutput, GroundedAnswer
 from shared.services.law import LawCorpus, LawIndex
 from src.law_eval import compare, read_inputs
 from src.main import create_app
@@ -100,6 +100,45 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(out["complete"])
         self.assertIsNone(out["regression_passed"])
         self.assertIsNone(out["delta"]["faithfulness"])
+
+    def test_explicit_delegation_uses_verified_child_article(self):
+        keys = self.index.by_article[("민간임대주택에 관한 특별법", "제7조")]
+        links = self.index._linked_evidence(keys)
+        child = self.index.by_article[("민간임대주택에 관한 특별법 시행령", "제6조")]
+        self.assertTrue(set(links) & set(child))
+
+    def test_partial_answer_keeps_only_verified_sources_and_names_missing_requirement(self):
+        source = self.corpus.documents[self.index.by_article[("주거급여법", "제8조")][0]]
+        supported = AnswerPart(requirement_number=1, text="소유 주택에 거주하는 사람에게 지급합니다.",
+                               cited_numbers=[1])
+        with patch.object(self.index, "_structured", return_value=GroundedAnswer(parts=[supported])):
+            out = self.index.answer("질문", [source], requirements=["지급 대상", "전국 공통 수리 단가"])
+        self.assertEqual(out["status"], "partial_evidence")
+        self.assertEqual(out["missing_requirements"], ["전국 공통 수리 단가"])
+        self.assertEqual([s["chunk_id"] for s in out["sources"]], [source.id])
+
+    def test_unanswered_and_out_of_range_citation(self):
+        source = next(iter(self.corpus.documents.values()))
+        with patch.object(self.index, "_structured", return_value=GroundedAnswer(parts=[])):
+            out = self.index.answer("질문", [source], requirements=["근거 없는 요청"])
+        self.assertEqual((out["status"], out["sources"]), ("insufficient_evidence", []))
+        unconfirmed = AnswerPart(requirement_number=1, text="제시된 조문에는 계좌번호가 지정되어 있지 않습니다.",
+                                 cited_numbers=[1])
+        with patch.object(self.index, "_structured", return_value=GroundedAnswer(parts=[unconfirmed])):
+            out = self.index.answer("질문", [source], requirements=["근거 없는 요청"])
+        self.assertEqual((out["status"], out["sources"]), ("insufficient_evidence", []))
+        invalid = AnswerPart(requirement_number=1, text="범위 밖 근거입니다.", cited_numbers=[2])
+        with patch.object(self.index, "_structured", return_value=GroundedAnswer(parts=[invalid])):
+            with self.assertRaises(SharedException) as raised:
+                self.index.answer("질문", [source], requirements=["항목"])
+        self.assertEqual(raised.exception.error_code, "INVALID_LAW_CITATION")
+
+    def test_vector_control_does_not_use_requirement_planner(self):
+        source = next(iter(self.corpus.documents))
+        with patch.object(self.index, "answer_evidence") as planner:
+            docs, trace = self.index.retrieve_for_answer("질문", "vector_only", dense=[source])
+        planner.assert_not_called()
+        self.assertEqual(([doc.id for doc in docs], trace), ([source], {}))
 
 
 if __name__ == "__main__":

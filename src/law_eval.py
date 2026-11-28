@@ -15,6 +15,7 @@ from shared.services.law import DATA, LawCorpus, LawIndex
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLD = DATA / "law_golden_qa.json"
+RESULT = ROOT / "evidence/law_eval_requirements_v1.json"
 MODES = ("vector_only", "hybrid_rerank")
 METRICS = ("context_precision", "context_recall", "faithfulness", "answer_relevancy")
 
@@ -61,16 +62,16 @@ def collect_live(index, cases, modes=MODES):
         for mode in modes:
             start = time.perf_counter()
             error = retrieval_error
-            docs, answer = [], None
+            docs, answer, trace = [], None, {}
             if error is None:
                 try:
-                    docs = index.retrieve(question, mode, dense=dense)
+                    docs, trace = index.retrieve_for_answer(question, mode, dense=dense)
                 except Exception as exc:
                     error = {"stage": "search_or_rerank", "type": type(exc).__name__,
                              "code": getattr(exc, "error_code", None)}
             if error is None:
                 try:
-                    answer = index.answer(question, docs)
+                    answer = index.answer(question, docs, requirements=trace.get("requirements"))
                 except Exception as exc:
                     error = {"stage": "answer", "type": type(exc).__name__,
                              "code": getattr(exc, "error_code", None)}
@@ -80,6 +81,8 @@ def collect_live(index, cases, modes=MODES):
                 "contexts": [doc.page_content for doc in docs],
                 "retrieved_ids": [doc.id for doc in docs],
                 "source_chunk_ids": [item["chunk_id"] for item in answer["sources"]] if answer else [],
+                "missing_requirements": answer.get("missing_requirements", []) if answer else [],
+                "retrieval_trace": trace,
                 "evidence_found": support(case, docs), "shared_vector_seconds": round(dense_seconds, 3),
                 "search_and_answer_seconds": round(time.perf_counter() - start, 3),
                 "error": error, "metrics": dict.fromkeys(METRICS)})
@@ -178,7 +181,7 @@ def summarize_mode(records, mode, source, collect_only):
             "retrieval": {"hit_at_5": sum(any(row["evidence_found"]) for row in records),
                           "full_evidence_at_5": sum(all(row["evidence_found"]) for row in records)},
             "answer_statuses": {status: sum(row["status"] == status for row in records)
-                                for status in ("answered", "insufficient_evidence", "offline_preview")},
+                                for status in ("answered", "partial_evidence", "insufficient_evidence", "offline_preview")},
             "diagnostics": {row["id"]: diagnose(row["metrics"]) for row in records}, "records": records}
 
 
@@ -187,6 +190,7 @@ def run_live(index, cases, golden_hash):
     for mode in MODES:
         score_live(records[mode], index.runtime)
     return {"official_ragas": True, "backend": "langchain_pgvector", "domain": "housing_law",
+            "answer_pipeline": "requirements_and_linked_law",
             "model": index.runtime.config.chat_model, "embedding_model": index.runtime.config.embedding_model,
             "corpus_sha256": index.corpus.manifest["sha256"], "golden_sha256": golden_hash,
             "profile_sha256": index.corpus.profile_sha256, "collection": index.collection,
@@ -194,7 +198,7 @@ def run_live(index, cases, golden_hash):
 
 
 def saved_runs(index, cases, golden_hash):
-    path = Path(os.getenv("CH4_EVAL_RESULT_PATH", str(ROOT / "evidence/law_eval_live.json")))
+    path = Path(os.getenv("CH4_EVAL_RESULT_PATH", str(RESULT)))
     if not path.is_file():
         raise SharedException("로컬 전체 법령 실측 결과를 준비하세요.", status_code=409,
                               error_code="EVALUATION_EVIDENCE_REQUIRED")
@@ -222,6 +226,8 @@ def saved_runs(index, cases, golden_hash):
                         or row["evidence_found"] != support(case, docs)
                         or set(row["source_chunk_ids"]) - set(row["retrieved_ids"])
                         or (row["status"] == "insufficient_evidence" and row["source_chunk_ids"])
+                        or (row["status"] == "partial_evidence"
+                            and (not row["source_chunk_ids"] or not row.get("missing_requirements")))
                         or set(row["metrics"]) != set(METRICS)):
                     raise ValueError("법령 실측 근거가 다릅니다.")
                 for key, value in row["metrics"].items():
@@ -239,7 +245,7 @@ def saved_runs(index, cases, golden_hash):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true", help="CH4 개인 DB 및 모델로 전체 법령 평가를 실행합니다.")
-    parser.add_argument("--output", type=Path, default=ROOT / "evidence/law_eval_live.json")
+    parser.add_argument("--output", type=Path, default=RESULT)
     args = parser.parse_args()
     corpus = LawCorpus.load()
     cases, golden_hash = read_inputs(corpus)
