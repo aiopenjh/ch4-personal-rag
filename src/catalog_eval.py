@@ -6,10 +6,14 @@ import math
 import os
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 
+from pydantic import BaseModel
+
+from shared.core.config import LiveSettings
+from shared.core.exceptions import SharedException
+from shared.core.vector_store import initialize_runtime
 from shared.services.recommend import (CATALOG_TABLE as TABLE, catalog_tokens as tokens,
-                                       initialize_catalog as initialize, product_text, ranked_products,
+                                       catalog_fingerprint, initialize_catalog as initialize, product_text, ranked_products,
                                        sync_catalog)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,42 +57,34 @@ def read_inputs():
     return products, cases
 
 
-def embed(client, model, inputs):
-    result = client.embeddings.create(model=model, input=inputs, dimensions=1536)
-    out = sorted(result.data, key=lambda row: row.index)
-    if len(out) != len(inputs) or [row.index for row in out] != list(range(len(inputs))):
-        raise RuntimeError("Embedding batch did not return one vector per input.")
-    return [json.dumps(row.embedding, allow_nan=False) for row in out]
+class CandidateOrder(BaseModel):
+    ids: list[str]
 
 
-def sync(conn, client, model, products):
-    return sync_catalog(conn, lambda texts: embed(client, model, texts), model, products)
+class CatalogAnswer(BaseModel):
+    answer: str
 
 
-def json_completion(client, model, instructions, payload):
-    r = client.chat.completions.create(model=model, response_format={"type": "json_object"},
-        messages=[{"role": "system", "content": instructions},
-                  {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
-    return json.loads(r.choices[0].message.content)
+def structured_completion(chat, schema, instructions, payload):
+    result = chat.with_structured_output(schema).invoke([
+        ("system", instructions), ("human", json.dumps(payload, ensure_ascii=False))])
+    return schema.model_validate(result)
 
 
-def rerank(client, model, question, candidate_ids, bodies, k):
-    result = json_completion(client, model,
+def rerank(chat, question, candidate_ids, bodies, k):
+    result = structured_completion(chat, CandidateOrder,
         '상품 검색 순위 평가자다. 근거를 제공하는 상품 ID를 질문 관련성 순으로 골라 JSON {"ids":[...]}로 출력한다. 후보 외 ID를 만들지 않는다.',
         {"question": question, "candidates": [{"id": key, "text": bodies[key]} for key in candidate_ids]})
-    suggested = result.get("ids")
-    if not isinstance(suggested, list) or any(not isinstance(key, str) for key in suggested):
-        raise ValueError("Reranker did not return a list of product IDs.")
-    return list(dict.fromkeys([key for key in suggested if key in candidate_ids] + candidate_ids))[:k]
+    return list(dict.fromkeys([key for key in result.ids if key in candidate_ids] + candidate_ids))[:k]
 
 
-def answer(client, model, question, ranked, bodies):
+def answer(chat, question, ranked, bodies):
     contexts = [bodies[key] for key in ranked]
-    result = json_completion(client, model,
+    result = structured_completion(chat, CatalogAnswer,
         '제공된 상품 문맥에서 확인되는 사실만 한국어로 간결히 답한다. 근거 부족을 명시한다. JSON {"answer":"..."}만 출력한다.',
         {"question": question, "contexts": contexts})
-    response = result.get("answer")
-    if not isinstance(response, str) or not response.strip():
+    response = result.answer.strip()
+    if not response:
         raise ValueError("Model returned no answer.")
     return response, contexts
 
@@ -107,29 +103,20 @@ def build_dataset(records, dataset_factory):
     })
 
 
-def measure(records, chat_model, embedding_model, key):
+def measure(records, runtime):
+    os.environ.setdefault("RAGAS_DO_NOT_TRACK", "true")
     from datasets import Dataset
-    from langchain_openai import ChatOpenAI, OpenAIEmbeddings
     from ragas import evaluate
     from ragas.embeddings import LangchainEmbeddingsWrapper
     from ragas.llms import LangchainLLMWrapper
     from ragas.metrics import AnswerRelevancy, Faithfulness, LLMContextPrecisionWithReference, LLMContextRecall
     from ragas.run_config import RunConfig
 
-    class JudgeChatOpenAI(ChatOpenAI):
-        def _get_request_payload(self, input_, *, stop=None, **kwargs):
-            payload = super()._get_request_payload(input_, stop=stop, **kwargs)
-            if chat_model.startswith("gpt-6"):
-                # The legacy RAGAS wrapper injects 0.01/0.3, which this model rejects.
-                payload.pop("temperature", None)
-            return payload
-
     evaluation = evaluate(
         build_dataset(records, Dataset),
         metrics=[LLMContextPrecisionWithReference(), LLMContextRecall(), Faithfulness(), AnswerRelevancy()],
-        llm=LangchainLLMWrapper(JudgeChatOpenAI(model=chat_model, api_key=key, timeout=45, max_retries=1)),
-        embeddings=LangchainEmbeddingsWrapper(OpenAIEmbeddings(model=embedding_model, api_key=key,
-                                                               dimensions=1536, max_retries=1)),
+        llm=LangchainLLMWrapper(runtime.chat, bypass_temperature=True, bypass_n=True),
+        embeddings=LangchainEmbeddingsWrapper(runtime.embeddings),
         run_config=RunConfig(timeout=90, max_retries=1, max_workers=2),
         raise_exceptions=False, show_progress=False,
     )
@@ -165,48 +152,147 @@ def compare(by_mode):
                             for mode, group in zip(MODES, (base, improved))}}
 
 
-def run_live(products, cases, *, dsn, key, chat_model, embedding_model):
-    from openai import OpenAI
-    from psycopg import connect
+def collect_live(products, cases, runtime, modes=MODES):
     from rank_bm25 import BM25Okapi
 
-    client = OpenAI(api_key=key, timeout=45, max_retries=1)
     ids = sorted(products)
     bodies = {key: product_text(products[key]) for key in ids}
     texts = [tokens(bodies[key]) for key in ids]
     bm25 = BM25Okapi(texts)
-    records = {mode: [] for mode in MODES}
-    with connect(dsn, connect_timeout=5) as conn:
-        initialize(conn)
-        first = sync(conn, client, embedding_model, products)
-        second = sync(conn, client, embedding_model, products)
+    records = {mode: [] for mode in modes}
+    with runtime.connect() as conn:
+        saved = dict(conn.execute(f"SELECT id, fingerprint FROM {TABLE}").fetchall())
+        if any(saved.get(i) != catalog_fingerprint(runtime.config.embedding_model, products[i])[0] for i in ids):
+            raise SharedException("공식 상품 색인과 임베딩 모델을 먼저 동기화하세요.", status_code=409,
+                                  error_code="CATALOG_SYNC_REQUIRED")
         for case in cases:
             question = case["question"]
             started = time.monotonic()
-            vector = embed(client, embedding_model, [question])[0]
-            dense, candidates = retrieve(conn, vector, question, ids, texts, bm25)
+            retrieval_error = None
+            try:
+                vector = json.dumps(runtime.embeddings.embed_query(question), allow_nan=False)
+                with conn.transaction():
+                    dense, candidates = retrieve(conn, vector, question, ids, texts, bm25)
+            except Exception as exc:
+                retrieval_error = {"stage": "retrieval", "type": type(exc).__name__}
             retrieve_seconds = time.monotonic() - started
-            for mode in MODES:
+            for mode in modes:
                 started = time.monotonic()
-                ranked = dense if mode == "vector_only" else rerank(client, chat_model, question, candidates, bodies, 5)
-                response, contexts = answer(client, chat_model, question, ranked, bodies)
+                error = retrieval_error
+                ranked, contexts, response = [], [], None
+                if error is None:
+                    try:
+                        ranked = dense if mode == "vector_only" else rerank(runtime.chat, question, candidates, bodies, 5)
+                    except Exception as exc:
+                        error = {"stage": "rerank", "type": type(exc).__name__}
+                if error is None:
+                    contexts = [bodies[key] for key in ranked]
+                    try:
+                        response, contexts = answer(runtime.chat, question, ranked, bodies)
+                    except Exception as exc:
+                        error = {"stage": "answer", "type": type(exc).__name__}
                 ranks = {key: i for i, key in enumerate(ranked, 1)}
                 records[mode].append({"id": case["id"], "type": case["type"], "question": question,
                     "reference": case["reference"], "answer": response, "contexts": contexts,
                     "retrieved_ids": ranked, "expected_ranks": {t["id"]: ranks.get(t["id"]) for t in case["targets"]},
                     "shared_retrieval_seconds": round(retrieve_seconds, 3),
-                    "rerank_and_answer_seconds": round(time.monotonic() - started, 3)})
-    for mode in MODES:
-        for row, values in zip(records[mode], measure(records[mode], chat_model, embedding_model, key), strict=True):
+                    "rerank_and_answer_seconds": round(time.monotonic() - started, 3),
+                    "error": error, "metrics": dict.fromkeys(METRICS)})
+    return records
+
+
+def score_live(records, runtime):
+    valid = [row for row in records if not row["error"]]
+    if valid:
+        try:
+            scores = measure(valid, runtime)
+            if len(scores) != len(valid):
+                raise ValueError("RAGAS score count mismatch")
+        except Exception as exc:
+            for row in valid:
+                row["error"] = {"stage": "judge", "type": type(exc).__name__}
+            return
+        for row, values in zip(valid, scores, strict=True):
             row["metrics"] = values
-    return {"official_ragas": True, "model": chat_model, "embedding_model": embedding_model,
+            missing = [key for key, value in values.items() if value is None]
+            if missing:
+                row["error"] = {"stage": "judge", "missing_metrics": missing}
+
+
+def run_live(products, cases, runtime):
+    model = runtime.config.embedding_model
+    def embed_batch(texts):
+        return [json.dumps(v, allow_nan=False) for v in runtime.embeddings.embed_documents(texts)]
+
+    with runtime.connect() as conn:
+        initialize(conn)
+        first = sync_catalog(conn, embed_batch, model, products)
+        second = sync_catalog(conn, embed_batch, model, products)
+    records = collect_live(products, cases, runtime)
+    for mode in MODES:
+        score_live(records[mode], runtime)
+    return {"official_ragas": True, "model": runtime.config.chat_model, "embedding_model": model,
             "catalog_git_blob": BLOB, "sync_first": first, "sync_second": second,
             "comparison": compare(records), "runs": records}
 
 
+def saved_runs(products, cases):
+    path = Path(os.getenv("CH4_EVAL_RESULT_PATH", str(ROOT / "evidence/catalog_eval_live.json")))
+    if not path.is_file():
+        raise SharedException("로컬 전체 실측 결과를 준비하세요.", status_code=409,
+                              error_code="EVALUATION_EVIDENCE_REQUIRED")
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        expected = {case["id"]: case for case in cases}
+        if (saved["scope"] != "full_golden" or saved["official_ragas"] is not True or saved["catalog_git_blob"] != BLOB
+                or set(saved["runs"]) != set(MODES)):
+            raise ValueError("Evidence identity mismatch")
+        for mode in MODES:
+            records = saved["runs"][mode]
+            if len(records) != len(expected) or {r["id"] for r in records} != expected.keys():
+                raise ValueError("Golden IDs mismatch")
+            for row in records:
+                case = expected[row["id"]]
+                ids = row["retrieved_ids"]
+                ranks = {key: i for i, key in enumerate(ids, 1)}
+                if (any(row[key] != case[key] for key in ("type", "question", "reference")) or len(ranks) != len(ids)
+                        or len(ids) > 5 or row["contexts"] != [product_text(products[key]) for key in ids]
+                        or row["expected_ranks"] != {target["id"]: ranks.get(target["id"]) for target in case["targets"]}
+                        or set(row["metrics"]) != set(METRICS)):
+                    raise ValueError("Evidence row mismatch")
+                for key, value in row["metrics"].items():
+                    lower = -1 if key == "answer_relevancy" else 0
+                    if value is not None and (type(value) not in (int, float) or not lower <= value <= 1):
+                        raise ValueError("Invalid metric value")
+        if compare(saved["runs"]) != saved["comparison"]:
+            raise ValueError("Stored comparison mismatch")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise SharedException("저장 실측과 현재 골든 QA 또는 검색 근거가 일치하지 않습니다.", status_code=409,
+                              error_code="EVALUATION_EVIDENCE_MISMATCH") from None
+    return saved["runs"]
+
+
+def summarize_mode(records, mode, source, collect_only):
+    from shared.services.evaluation import diagnose
+
+    if collect_only:
+        records = [dict(row, metrics=dict.fromkeys(METRICS)) for row in records]
+    metrics = {}
+    count = {}
+    for key in METRICS:
+        scores = [r["metrics"][key] for r in records if r["metrics"][key] is not None]
+        count[key] = len(scores)
+        metrics[key] = sum(scores) / len(scores) if scores else None
+    complete = all(n == len(records) for n in count.values())
+    return {"mode": mode, "source": source, "official_ragas": not collect_only,
+            "evaluation_status": "collected" if collect_only else "measured" if complete else "incomplete",
+            "cases": len(records), "metrics": metrics, "measured_counts": count,
+            "diagnostics": {row["id"]: diagnose(row["metrics"]) for row in records}, "records": records}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--execute", action="store_true", help="Opt in to OpenAI calls and writes to personal PGVector.")
+    parser.add_argument("--execute", action="store_true", help="Opt in to model calls and writes to personal PGVector.")
     parser.add_argument("--limit", type=int, help="Smoke only, not final evidence.")
     parser.add_argument("--output", type=Path, default=ROOT / "evidence/catalog_eval_live.json")
     args = parser.parse_args()
@@ -218,23 +304,21 @@ def main():
         return
     from dotenv import load_dotenv
     load_dotenv(ROOT / ".env")
-    dsn = os.getenv("CH4_DATABASE_URL", "").replace("postgresql+psycopg://", "postgresql://", 1)
-    key = os.getenv("OPENAI_API_KEY")
-    if not dsn or not key:
-        parser.error("Set CH4_DATABASE_URL (personal PGVector) and OPENAI_API_KEY in the local .env.")
-    db = urlsplit(dsn)
-    if db.scheme not in ("postgres", "postgresql") or db.hostname not in ("localhost", "127.0.0.1", "::1") or db.path != "/ch4_personal":
-        parser.error("Use the dedicated local PostgreSQL database ch4_personal, not the team DB.")
     if args.limit is not None and not 1 <= args.limit < len(cases):
         parser.error("--limit must be between 1 and the full dataset size minus 1.")
-    result = run_live(products, cases[:args.limit], dsn=dsn, key=key,
-                      chat_model=os.getenv("CH4_CHAT_MODEL", "gpt-6-luna"),
-                      embedding_model=os.getenv("CH4_EMBEDDING_MODEL", "text-embedding-3-small"))
-    result["scope"] = "smoke_only" if args.limit else "full_golden"
     if args.limit and args.output == ROOT / "evidence/catalog_eval_live.json":
         args.output = ROOT / "evidence/catalog_eval_smoke.json"
+    if args.output.exists():
+        parser.error("Output already exists. Use a new --output filename to preserve measurements.")
+    try:
+        runtime = initialize_runtime(LiveSettings.from_env())
+    except Exception as exc:
+        parser.error(f"CH4 DB/model startup failed ({type(exc).__name__}).")
+    result = run_live(products, cases[:args.limit], runtime)
+    result["scope"] = "smoke_only" if args.limit else "full_golden"
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    with args.output.open("x", encoding="utf-8") as out:
+        json.dump(result, out, ensure_ascii=False, indent=2, allow_nan=False)
     print(json.dumps(result["comparison"], ensure_ascii=False, indent=2))
     if not result["comparison"]["complete"]:
         raise SystemExit(2)

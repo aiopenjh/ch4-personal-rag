@@ -115,55 +115,17 @@ class PolicyIndex:
 
 
 class PgPolicyIndex:
-    def __init__(self, runtime):
-        self.runtime = runtime
-        self.model_key = f"{runtime.config.embedding_class}:{runtime.config.embedding_model}"
-        with runtime.connect() as conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS ch4_personal_policy_v1 (
-                id text PRIMARY KEY, doc_id text NOT NULL, department text NOT NULL,
-                content_hash text NOT NULL, model_key text NOT NULL, body text NOT NULL,
-                metadata jsonb NOT NULL, embedding vector(1536) NOT NULL)""")
-
-    def _fetch_existing_hashes(self, conn, doc_ids):
-        return {cid: (digest, model) for cid, digest, model in conn.execute(
-            "SELECT id, content_hash, model_key FROM ch4_personal_policy_v1 WHERE doc_id = ANY(%s)",
-            (doc_ids,))}
+    def __init__(self, store, model):
+        self.store = store
+        self.model = model
 
     def index(self, documents):
         validate_documents(documents)
-        doc_ids = sorted(item.doc_id for item in documents)
         chunks = {doc.id: doc for item in documents for doc in policy_chunks(item)}
-        with self.runtime.connect() as conn:
-            for doc_id in doc_ids:
-                conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("ch4_policy:" + doc_id,))
-            existing = self._fetch_existing_hashes(conn, doc_ids)
-            changed = [doc for cid, doc in chunks.items()
-                       if existing.get(cid) != (doc.metadata["content_hash"], self.model_key)]
-            removed = sorted(existing.keys() - chunks.keys())
-            if changed:
-                embeddings = self.runtime.embeddings.embed_documents([doc.page_content for doc in changed])
-                with conn.cursor() as cursor:
-                    cursor.executemany("""INSERT INTO ch4_personal_policy_v1
-                        (id, doc_id, department, content_hash, model_key, body, metadata, embedding)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb,%s::vector)
-                        ON CONFLICT (id) DO UPDATE SET doc_id=excluded.doc_id, department=excluded.department,
-                        content_hash=excluded.content_hash, model_key=excluded.model_key, body=excluded.body,
-                        metadata=excluded.metadata, embedding=excluded.embedding""",
-                        [(doc.id, doc.metadata["doc_id"], doc.metadata["department"], doc.metadata["content_hash"],
-                          self.model_key, doc.page_content, json.dumps(doc.metadata, ensure_ascii=False),
-                          json.dumps(vector, allow_nan=False)) for doc, vector in zip(changed, embeddings, strict=True)])
-            if removed:
-                conn.execute("DELETE FROM ch4_personal_policy_v1 WHERE id = ANY(%s)", (removed,))
-        return {"indexed_chunks": len(changed), "skipped_chunks": len(chunks) - len(changed),
-                "deleted_chunks": len(removed)}
+        return self.store.replace_document_chunks([item.doc_id for item in documents], chunks)
 
     def ask(self, request):
-        vector = json.dumps(self.runtime.embeddings.embed_query(request.question), allow_nan=False)
-        with self.runtime.connect() as conn:
-            rows = conn.execute("""SELECT body, metadata, 1 - (embedding <=> %s::vector) AS similarity
-                FROM ch4_personal_policy_v1 WHERE department = %s AND model_key = %s
-                ORDER BY similarity DESC, id LIMIT %s""",
-                (vector, request.department, self.model_key, request.top_k)).fetchall()
-        docs = [Document(page_content=body, metadata=meta) for body, meta, score in rows
-                if score >= request.score_threshold]
-        return generate_cited_answer(request.question, docs, self.runtime.chat)
+        hits = self.store.similarity_search_with_score(request.question, k=request.top_k,
+                                                       filter={"department": request.department})
+        docs = [doc for doc, score in hits if score >= request.score_threshold]
+        return generate_cited_answer(request.question, docs, self.model)

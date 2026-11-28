@@ -10,7 +10,8 @@ def diagnose(scores):
              "faithfulness": ("UNSUPPORTED_CLAIM", "실제 주입 근거·인용·출력 제약을 확인"),
              "answer_relevancy": ("ANSWER_IRRELEVANCE", "질문 의도와 답변의 대응을 확인")}
     return [{"type": kind, "metric": metric, "prescription": prescription}
-            for metric, (kind, prescription) in rules.items() if scores[metric] < 0.7]
+            for metric, (kind, prescription) in rules.items()
+            if scores.get(metric) is not None and scores[metric] < 0.7]
 
 
 def regression(request):

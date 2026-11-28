@@ -97,6 +97,8 @@ class RerankOutput(RequestModel):
 class EvaluationRequest(RequestModel):
     mode: Literal["vector_only", "hybrid_rerank"] = "vector_only"
     collect_only: bool = True
+    source: Literal["saved", "fresh"] = "saved"
+    question_ids: list[str] | None = Field(default=None, min_length=1, max_length=9)
 
 
 Score = Annotated[FiniteFloat, Field(ge=0, le=1)]
@@ -113,4 +115,8 @@ class RegressionRequest(RequestModel):
     baseline: MetricScores
     improved: MetricScores
     provenance: Literal["synthetic_local_test"]
+    tolerance: Annotated[FiniteFloat, Field(ge=0, le=0.1)] = 0
+
+
+class SavedRegressionRequest(RequestModel):
     tolerance: Annotated[FiniteFloat, Field(ge=0, le=0.1)] = 0

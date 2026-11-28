@@ -8,10 +8,10 @@ CH4의 공통 API, 문서 챗봇, 상품 추천, RAG 평가를 하나의 개인 
 
 | 과제 | 구현·검증 범위 | 실측·실행 증빙 | 미완료 |
 | --- | --- | --- | --- |
-| 1. FastAPI 공통 인프라 | `lifespan`, `APIResponse`, 표준 400·422·500 응답, 공통 모델·DB 인터페이스 | 별도 실연동으로 PGVector·채팅·임베딩 시작 확인, Swagger·표준 422 실제 HTTP 확인 | 제출용 화면 캡처 |
+| 1. FastAPI 공통 인프라 | `lifespan`, `APIResponse`, 표준 400·422·500 응답, `BaseChatModel`·`Embeddings`·`VectorStore`·DB Protocol | 별도 실연동으로 PGVector·채팅·임베딩 시작 확인, Swagger·표준 422 실제 HTTP 확인 | 제출용 화면 캡처 |
 | 2. 문서 챗봇 | 청킹 비교, 전용 PGVector의 해시 기반 증분 적재, 부서·유사도 필터, 구조화 인용 | 가상 규정으로 실제 HTTP 적재·스킵·이전 청크 제거·부서 격리·인용 확인 | 제출용 화면 캡처 |
 | 3. 활동로그 상품 추천 | 공식 카탈로그 배치·증분 적재, 모델코드·RRF 검색, 활동로그 이원 질의와 구조화 재정렬 | 실제 HTTP로 1,000건 적재·재호출 1,000건 스킵, 정확 모델 1위, 활동로그 추천 조건 확인 | 제출용 화면 캡처 또는 영상 |
-| 4. RAGAS 평가·회귀 | 골든 QA 9문항, 동일 문항의 두 모드 상위 5개·답변 수집, 지표별 실패 진단과 회귀 판정 | CLI에서 RAGAS 4지표 72개, 결측 0건, 평균 지표 기준 회귀 통과 | `/v1/evaluations/dataset`, `/run`, `/regression`의 실제 데이터·평가기 연결과 실행 캡처 |
+| 4. RAGAS 평가·회귀 | 공식 골든 QA 조회, 저장 실측 검증·회귀, 선택 새 평가의 검색·답변·RAGAS 실행 | 기존 9문항 72개 점수와 회귀 결과를 HTTP로 검증, 새 HTTP 평가에서 모드별 1문항·4지표 확인 | 제출용 화면 캡처와 새 경로에서의 전체 9문항 반복 측정 |
 
 위 표는 현재 상태다. 기존 문서는 오프라인 준비 시점의 결정과 검증 기록을 보존한다. 제출용 README 캡처·시연 영상, 재현 환경 점검, 이해도 검토는 남아 있다.
 
@@ -41,7 +41,7 @@ Invoke-RestMethod "$base/v1/evaluations/dataset"
 
 두 번째 문서 적재의 `indexed_chunks`는 0이고 기존 청크 수가 `skipped_chunks`에 표시된다. 표준 422 응답은 Swagger의 `POST /v1/chatbot/ask`에 `{"question":"","department":"상담팀"}`을 보내 확인한다.
 
-`GET /v1/evaluations/dataset`은 가상 QA 4문항을 반환한다. `POST /v1/evaluations/run`은 오프라인 수집만 지원하고 지표는 `null`, 상태는 `not_measured`다. `collect_only=false` 요청은 `503 RAGAS_NOT_CONFIGURED`로 응답한다. 회귀 API는 `synthetic_local_test`로 표시한 입력에 대해 계산 규칙을 검증한다. 부서 필터는 문서 메타데이터에 적용한다.
+오프라인 모드에서 `GET /v1/evaluations/dataset`은 가상 QA 4문항을 반환한다. `POST /v1/evaluations/run`의 오프라인 수집 지표는 `null`이고, `collect_only=false` 요청은 `503 RAGAS_NOT_CONFIGURED`로 응답한다. 오프라인 회귀 API는 `synthetic_local_test` 입력의 계산 규칙을 확인한다.
 
 ### 실연동 모드
 
@@ -85,6 +85,22 @@ Invoke-RestMethod -Method Post "$base/v1/recommend/personalized" -ContentType 'a
 
 빈 검증 스키마에서 공식 1,000건을 100개씩 10배치로 적재했고, 두 번째 호출은 1,000건을 스킵했다. 기존 색인이 있는 환경에서는 첫 호출부터 스킵될 수 있다. 정확 모델코드 검색에서 `17Z90S-KR0001`이 1위였고, 합성 활동로그 추천에서 `17Z90S-KR0009`가 1위였다. 추천 응답의 두 검색 질의, 32GB 사양, 클릭 근거와 예산 필터를 확인했다.
 
+#### 평가와 회귀 API 확인
+
+실연동 서버에서 `/dataset`은 공식 상품에 근거한 골든 QA를 반환한다. `/run`의 `saved`는 로컬 전체 실측 파일의 카탈로그·골든 ID·검색 근거·지표를 대조해 재사용한다. `/regression`도 이 파일에서 두 모드의 차이를 다시 계산한다. 기본 파일은 `evidence/catalog_eval_live.json`이다. 다른 전체 결과를 쓰려면 서버의 `CH4_EVAL_RESULT_PATH`에 로컬 경로를 지정한다. 파일이 없거나 예비 파일만 있으면 409로 안내한다.
+
+```powershell
+$base = 'http://127.0.0.1:8520/v1/evaluations'
+(Invoke-RestMethod "$base/dataset").data.dataset.Count
+$run = Invoke-RestMethod -Method Post "$base/run" -ContentType 'application/json' -Body '{"mode":"vector_only","source":"saved","collect_only":false}'
+$run.data | Select-Object source, evaluation_status, cases, metrics, diagnostics
+(Invoke-RestMethod -Method Post "$base/regression" -ContentType 'application/json' -Body '{}').data | Select-Object provenance, paired_cases, improvement_delta, regression_passed
+```
+
+새 모델 측정은 `source="fresh"`, `collect_only=false`로 요청한다. 먼저 공식 카탈로그 동기화를 마친다. 예를 들어 `{"mode":"hybrid_rerank","source":"fresh","collect_only":false,"question_ids":["CAT-01"]}`을 `/run`에 보내면 지정한 한 문항을 검색·생성·채점한다. `question_ids`를 생략하면 9문항을 처리한다. 새 API 결과는 저장된 전체 실측을 덮어쓰지 않는다.
+
+검증에서 `/dataset`은 9문항, 두 `saved` 실행은 전체 지표 72개를 반환했다. 벡터 단독은 `RETRIEVAL_FAILURE` 5문항, `/regression`은 9쌍과 `regression_passed=true`였다. 1문항 예비 파일은 409로 거절했다. `fresh`는 같은 한 문항을 두 모드에서 실행해 모드별 4지표를 새로 측정했다.
+
 ## 공식 상품 골든 QA 재현
 
 [튜터 상품 카탈로그](https://github.com/yonggyo1125/rag_practice/blob/f050442e4a804dddbebdfd47fcc66a75c5343a72/rag-enterprise-api/data/korean_products.json)의 상품 1,000건을 사용한다. 카탈로그 Git blob SHA는 `539b5b58697c9ea7634a0291017bd65243e18599`다. 골든 QA는 모델코드 정확 매칭, 단일 상품 질의, 상품 간 비교 각 3문항이다. 사전 확인은 상품 ID·모델명·정답의 수치나 사양을 원본과 대조한다. [카탈로그](data/korean_products.json) · [골든 QA](data/catalog_golden_qa.json)
@@ -94,7 +110,7 @@ uv sync --extra catalog-eval
 uv run --no-sync python -B -X utf8 -m src.catalog_eval
 ```
 
-두 번째 명령은 DB·모델 호출 없이 1,000건과 QA 9문항을 확인한다. 아래 결과를 재현할 때는 로컬 실측 JSON의 생성·임베딩 모델과 동일한 모델을 사용한다.
+두 번째 명령은 DB·모델 호출 없이 1,000건과 QA 9문항을 확인한다. 실측 명령의 드라이버·모델 환경변수는 FastAPI 실연동과 같다. 과거 점수는 아래에 보존했고, 현재 CLI는 제공자 중립 구조화 출력으로 실행한다. 새 점수는 새로운 실행으로 기록한다.
 
 실측은 DB·모델을 사용한다. 드라이버의 인증 환경을 설정한 전용 PowerShell 터미널에서 접속 URL을 주입한다. 저장된 결과를 보존하기 위해 재현 명령은 별도 파일에 출력한다.
 
@@ -139,9 +155,9 @@ uv run --no-sync python -B -X utf8 -m unittest tests.test_catalog_eval -v
 ## 디렉터리 구조
 
 ```text
-src/main.py                  오프라인 FastAPI 진입점과 lifespan
+src/main.py                  FastAPI 진입점, 오프라인·실연동 lifespan
 src/catalog_eval.py          공식 상품 PGVector·RAGAS 평가 CLI
-shared/core/                 공통 설정, API 응답, 예외, 오프라인 팩토리
+shared/core/                 공통 설정, API 응답, 예외, DB·모델·벡터 팩토리
 shared/models.py             문서·상품·활동로그·평가 데이터 계약
 shared/services/             청킹·증분·검색·인용·추천·회귀 로직
 data/                        공식 상품 1,000건과 골든 QA 9문항, 오프라인 가상 자료

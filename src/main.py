@@ -15,12 +15,13 @@ from shared.core.schemas import APIResponse
 from shared.core.vector_store import get_vector_store, initialize_runtime
 from shared.models import (AskRequest, CatalogRequest, EvaluationRequest, IndexRequest,
                            KoreanProductMetadata, PolicyDocument, PreviewRequest, RegressionRequest,
-                           SearchRequest, UserActivityLog)
+                           SavedRegressionRequest, SearchRequest, UserActivityLog)
 from shared.services.chatbot import PgPolicyIndex, PolicyIndex, preview
 from shared.services.evaluation import collect, regression
 from shared.services.recommend import Catalog, PgCatalog
 from shared.services.samples import prepare_samples
-from src.catalog_eval import read_products
+from src.catalog_eval import (collect_live, compare as compare_real, read_inputs, read_products,
+                              saved_runs, score_live, summarize_mode)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -44,7 +45,8 @@ def create_app(data_dir: Path | None = None):
                 raise RuntimeError("CH4 전용 DB 및 로컬 모델 설정 초기화에 실패했습니다.") from None
         prepare_samples(data_dir)
         app.state.services = SimpleNamespace(
-            policies=PgPolicyIndex(runtime) if runtime else PolicyIndex(get_vector_store(settings.chatbot_collection)),
+            policies=PgPolicyIndex(get_vector_store("ch4_personal_policy_v1", runtime), runtime.chat)
+            if runtime else PolicyIndex(get_vector_store(settings.chatbot_collection)),
             catalog=PgCatalog(runtime, read_products()) if runtime else Catalog(get_vector_store(settings.recommend_collection)))
         app.state.data_dir = data_dir
         app.state.runtime = runtime
@@ -113,16 +115,52 @@ def create_app(data_dir: Path | None = None):
 
     @app.get("/v1/evaluations/dataset")
     def dataset() -> APIResponse[dict]:
+        if app.state.runtime:
+            _, golden = read_inputs()
+            return ok({"dataset": golden, "provenance": "official_catalog_golden_qa",
+                       "official_catalog_verified": True}, live=True)
         return ok({"dataset": read_sample("offline_golden_qa.json"), "provenance": "synthetic_local_fixture",
                    "official_catalog_verified": False})
 
     @app.post("/v1/evaluations/run")
     def evaluate(request: EvaluationRequest) -> APIResponse[dict]:
+        runtime = app.state.runtime
+        if runtime:
+            products, golden = read_inputs()
+            case_ids = request.question_ids
+            if case_ids is not None:
+                pool = {case["id"] for case in golden}
+                if len(set(case_ids)) != len(case_ids) or set(case_ids) - pool:
+                    raise SharedException("중복 없는 공식 평가 질문 ID를 지정하세요.", error_code="INVALID_GOLDEN_IDS")
+            if request.source == "saved":
+                records = [row for row in saved_runs(products, golden)[request.mode]
+                           if case_ids is None or row["id"] in case_ids]
+            else:
+                selected = [case for case in golden if case_ids is None or case["id"] in case_ids]
+                records = collect_live(products, selected, runtime, (request.mode,))[request.mode]
+                if not request.collect_only:
+                    score_live(records, runtime)
+            return ok(summarize_mode(records, request.mode, request.source, request.collect_only), live=True)
+        if request.source == "fresh" or request.question_ids is not None:
+            raise SharedException("실연동 모드가 필요합니다.", status_code=503, error_code="RAGAS_NOT_CONFIGURED")
         return ok(collect(app.state.services.catalog, read_sample("offline_golden_qa.json"),
                           request.mode, request.collect_only))
 
     @app.post("/v1/evaluations/regression")
-    def compare(request: RegressionRequest) -> APIResponse[dict]:
+    def compare(request: RegressionRequest | SavedRegressionRequest) -> APIResponse[dict]:
+        if app.state.runtime:
+            if not isinstance(request, SavedRegressionRequest):
+                raise SharedException("실연동 회귀는 서버의 실측 기록을 사용합니다.", error_code="SAVED_EVIDENCE_ONLY")
+            products, golden = read_inputs()
+            measured = compare_real(saved_runs(products, golden))
+            delta = measured["delta"]
+            return ok({**measured, "provenance": "saved_full_golden", "official_ragas": True,
+                       "improvement_delta": delta, "tolerance": request.tolerance,
+                       "regression_passed": all(v >= -request.tolerance for v in delta.values())
+                       if measured["complete"] else None}, live=True)
+        if not isinstance(request, RegressionRequest):
+            raise SharedException("오프라인 회귀 예제 입력이 필요합니다.", status_code=422,
+                                  error_code="OFFLINE_SCORES_REQUIRED")
         return ok(regression(request))
 
     return app

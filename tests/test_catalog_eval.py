@@ -13,18 +13,18 @@ class CatalogEvaluationTest(unittest.TestCase):
         self.assertTrue(all(case["reference"] for case in cases))
 
     def test_answer_and_judge_use_same_post_rerank_contexts(self):
-        client = Mock()
-        client.chat.completions.create.return_value.choices[0].message.content = '{"ids":["b","invented","b"]}'
+        chat = Mock()
+        structured = chat.with_structured_output.return_value
+        structured.invoke.side_effect = [{"ids": ["b", "invented", "b"]}, {"answer": "test"}]
         bodies = {"a": "one", "b": "two"}
-        ids = rerank(client, "model", "q", ["a", "b"], bodies, 2)
+        ids = rerank(chat, "q", ["a", "b"], bodies, 2)
         self.assertEqual(ids, ["b", "a"])
-        client.chat.completions.create.return_value.choices[0].message.content = '{"answer":"test"}'
-        response, contexts = answer(client, "model", "q", ids, bodies)
+        response, contexts = answer(chat, "q", ids, bodies)
         factory = Mock()
         build_dataset([{"question": "q", "answer": response, "contexts": contexts, "reference": "expected"}], factory)
         data = factory.from_dict.call_args.args[0]
         self.assertEqual(data["retrieved_contexts"], [["two", "one"]])
-        self.assertNotIn("expected", client.chat.completions.create.call_args.kwargs["messages"][1]["content"])
+        self.assertNotIn("expected", structured.invoke.call_args.args[0][1][1])
 
     def test_missing_not_zero_and_no_inflated_deltas(self):
         scores = dict.fromkeys(METRICS, 0.7)
