@@ -424,6 +424,35 @@ class EvidenceTests(unittest.TestCase):
                 self.index.activity_evidence("질문", ["이전 질문"], [doc])
         self.assertEqual(raised.exception.error_code, "INVALID_LAW_ACTIVITY_EVIDENCE")
 
+    def test_activity_uses_unique_official_chunk_when_model_swaps_candidates(self):
+        question = "절차에 맞는 법령을 찾아주세요."
+        history = ["계약 신고 기한이 궁금합니다."]
+        docs = [Document(id="first", page_content="계약 종료 효력의 근거가 있는 조문입니다.", metadata={"chunk_id": "first"}),
+                Document(id="second", page_content="계약 체결일부터 30일 이내에 신고한다.", metadata={"chunk_id": "second"})]
+        selection = ActivityRanking(matches=[
+            ActivityMatch(candidate_number=1, question_number=1, reason="계약 신고 기한",
+                          evidence_line=docs[1].page_content),
+            ActivityMatch(candidate_number=2, question_number=0, reason="계약 종료 효력",
+                          evidence_line=docs[0].page_content),
+            ActivityMatch(candidate_number=2, question_number=0, reason="중복 추천",
+                          evidence_line=docs[1].page_content),
+        ])
+        with patch.object(self.index, "_structured", return_value=selection):
+            items = self.index.activity_evidence(question, history, docs)
+        self.assertEqual([(item["chunk_id"], item["related_question"], item["evidence_line"]) for item in items],
+                         [("second", history[0], docs[1].page_content), ("first", question, docs[0].page_content)])
+
+    def test_activity_rejects_mismatched_number_when_excerpt_is_ambiguous(self):
+        excerpt = "공식 후보에 반복되는 문장입니다."
+        docs = [Document(id="other", page_content="해당 문장이 없는 첫 후보입니다."),
+                Document(id="one", page_content=excerpt), Document(id="two", page_content=f"제2조 {excerpt}")]
+        selection = ActivityRanking(matches=[ActivityMatch(candidate_number=1, question_number=0,
+                                                            reason="질문과 관련됨", evidence_line=excerpt)])
+        with patch.object(self.index, "_structured", return_value=selection):
+            with self.assertRaises(SharedException) as error:
+                self.index.activity_evidence("질문", [], docs)
+        self.assertEqual(error.exception.error_code, "INVALID_LAW_ACTIVITY_EVIDENCE")
+
 
 if __name__ == "__main__":
     unittest.main()

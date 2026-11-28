@@ -10,10 +10,10 @@
 | --- | --- | --- |
 | 1. 공통 인프라 | `GET /health`, `GET /docs` | 초기화·표준 응답·입력 오류 422 · [HTTP 응답](docs/law-proof/01-api.png) |
 | 2. 문서 챗봇 | `POST /v1/chatbot/chunks/preview`, `POST /v1/chatbot/documents/index`, `POST /v1/chatbot/ask` | 청킹 미리보기·증분 적재·공식 출처와 근거 부족 · [답변](docs/law-proof/02-chatbot.png) · [적재](docs/law-proof/03-search.png) |
-| 3. 검색·질문 기록 추천 | `POST /v1/laws/search`, `POST /v1/laws/activity` | 법령명·조번호 정확 검색 2/2 1위, BM25+PGVector/RRF·재정렬, 최근 질문에 맞는 조문과 근거 한 줄 · [HTTP 응답](docs/law-proof/03-search.png) |
+| 3. 검색·질문 기록 추천 | `POST /v1/laws/search`, `POST /v1/laws/activity` | 정확 조문 2/2 1위, BM25+PGVector/RRF·재정렬, 최근 질문별 조문·이유·근거 · [실제 결과](docs/law-activity-proof.md) · [재현 요청](docs/law-runbook.md#법령-검색과-최근-질문-추천-재현) |
 | 4. 골든 QA·회귀 | `GET /v1/evaluations/dataset`, `POST /v1/evaluations/run`, `POST /v1/evaluations/regression` | 골든 9문항·두 검색 모드·RAGAS 4지표 72/72, 저장 회귀 API HTTP 200 · [HTTP 응답](docs/law-proof/04-evaluation.png) |
 
-과제 3은 카탈로그 검색 대상과 활동 데이터를 각각 주거 법령 992조문·1,241청크와 최근 질문으로 대체했다. 상품 카탈로그 요구와는 범위가 다르며, 이 형태의 대체에 대한 튜터 승인은 확인되지 않았다.
+과제 3은 주거 법령 원본 992조문·1,241청크를 검색하고, 요청에 담긴 최근 검색 질문을 추천에 반영한다. 클릭·예산은 법령 근거 판단에 사용하지 않는다. 상품 카탈로그 요구와는 범위가 다르며, 이 형태의 대체에 대한 튜터 승인은 확인되지 않았다.
 
 ## 빠른 실행
 

@@ -35,7 +35,6 @@ Invoke-CH4Post '/v1/laws/sync' @{}
 Invoke-CH4Post '/v1/chatbot/documents/index' @{}
 Invoke-CH4Post '/v1/laws/search' @{ query = '주택임대차보호법 제6조의2'; mode = 'hybrid' }
 Invoke-CH4Post '/v1/chatbot/ask' @{ question = '묵시적 갱신 뒤 세입자가 계약을 해지하면 언제부터 효력이 있나요?' }
-Invoke-CH4Post '/v1/laws/activity' @{ question = '조금 전에 물어본 주거 법령의 절차에 해당하는 조문을 찾아주세요.'; recent_questions = @('새 임대차 계약의 신고 금액과 기한을 확인 중입니다.') }
 ```
 
 `/v1/laws/sync`와 `/v1/chatbot/documents/index`는 같은 공식 코퍼스 증분 동기화다. `/v1/laws/search`에서 `hybrid`는 가중 RRF, `hybrid_rerank`는 후보를 구조화 모델로 재정렬한다. 정확한 법령명과 조번호가 같이 주어지면 하이브리드 검색에서 해당 조문의 근거를 먼저 보여준다.
@@ -54,7 +53,38 @@ Invoke-CH4Post '/v1/laws/activity' @{ question = '조금 전에 물어본 주거
 
 챗봇의 `hybrid_rerank`는 질문의 필수 요구를 최대 네 항목으로 나눈다. 기존 검색 후보에 항목별 BM25 근거와 공식 조문이 위임·인용한 연결 조문을 추가한다. 재정렬에서 필수 항목별 근거를 먼저 배치해 상위 5개로 답한다. 일부만 확인되면 `partial_evidence`와 `missing_requirements`를 반환하고, 확인된 답에만 출처를 붙인다. 전부 확인되지 않으면 `insufficient_evidence`와 빈 `sources`를 반환한다. 색인 준비 부족과 모델 오류는 HTTP 오류로 구분한다. `vector_only`는 비교 대조군으로 기존 경로를 따른다.
 
-실측에서는 같은 합성 질문에 묵시적 갱신·해지 이력을 주면 **주택임대차보호법 제6조의2**, 신고 금액·기한 이력을 주면 **부동산 거래신고 등에 관한 법률 제6조의2**가 각각 1위였다. 두 응답 모두 키워드·시맨틱 질의를 반환하는 경로를 실행했다.
+## 법령 검색과 최근 질문 추천 재현
+
+개인 실연동 서버에서 색인을 준비한 뒤 [앞의 요청 함수](#실제-요청-예시)가 있는 터미널에서 실행한다.
+
+```powershell
+foreach ($q in '주택임대차보호법 제6조의2', '주택임대차보호법 시행령 제7조') {
+    (Invoke-CH4Post '/v1/laws/search' @{query=$q; mode='hybrid'; top_k=1}).data.items |
+        Select-Object rank, law_name, article, source_url
+}
+
+$query = '임대차 계약 신고를 할 때 기준 금액과 계약서 제출 시 확정일자 인정 요건을 알려주세요.'
+foreach ($mode in 'hybrid', 'hybrid_rerank') {
+    $data = (Invoke-CH4Post '/v1/laws/search' @{query=$query; mode=$mode; top_k=5}).data
+    $data | Select-Object mode, model_reranked
+    $data.items | Select-Object rank, law_name, article, source_url
+}
+
+$question = '조금 전에 물어본 주거 법령의 절차에 해당하는 조문을 찾아주세요.'
+$sessions = @(
+    @{name='갱신·해지'; history=@('묵시적으로 갱신된 전세 계약을 중간에 해지하면 언제 효력이 생기나요?')}
+    @{name='계약 신고'; history=@('새 임대차 계약의 신고 금액과 기한을 확인 중입니다.')}
+    @{name='이력 없음'; history=@()}
+)
+foreach ($session in $sessions) {
+    $session.name
+    $data = (Invoke-CH4Post '/v1/laws/activity' @{question=$question; recent_questions=$session.history}).data
+    $data.queries
+    $data.items | Select-Object law_name, article, related_question, reason, evidence_line, source_url | Format-List
+}
+```
+
+`/v1/laws/search`는 검색 순위와 조문 출처를 반환한다. `/v1/laws/activity`는 요청마다 제공한 `recent_questions`로 키워드·시맨틱 검색어를 만들고, 후보를 재정렬해 추천 이유와 검증된 원문 한 줄을 반환한다. 세션 간 이력은 저장하지 않는다. 이력이 빠진 모호한 질문에도 일반 추천이 나올 수 있다. [실제 순위·이력별 추천·한계](law-activity-proof.md)
 
 ### 법령 범위와 최소 유사도
 

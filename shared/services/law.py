@@ -580,15 +580,23 @@ class LawIndex:
                             reason=f"질문과 공식 청크에 ‘{word}’가 함께 나옵니다.", evidence_line=line[:240]))
                         break
         items, seen = [], set()
+        source_texts = [" ".join(doc.page_content.split()) for doc in docs]
         for match in matches:
             if match.candidate_number > len(docs) or match.question_number >= len(questions):
                 raise SharedException("질문 기록과 조문 근거를 연결할 수 없습니다.", status_code=502,
                                       error_code="INVALID_LAW_ACTIVITY_EVIDENCE")
-            doc = docs[match.candidate_number - 1]
             excerpt = " ".join(match.evidence_line.split())
-            if doc.id in seen or excerpt not in " ".join(doc.page_content.split()):
-                raise SharedException("질문 기록의 인용문이 공식 청크와 일치하지 않습니다.", status_code=502,
-                                      error_code="INVALID_LAW_ACTIVITY_EVIDENCE")
+            position = match.candidate_number - 1
+            if excerpt not in source_texts[position]:
+                # Models can pair a valid excerpt with the wrong candidate number.
+                matching = [i for i, text in enumerate(source_texts) if excerpt in text]
+                if len(matching) != 1:
+                    raise SharedException("질문 기록의 인용문을 공식 청크 하나로 확인할 수 없습니다.", status_code=502,
+                                          error_code="INVALID_LAW_ACTIVITY_EVIDENCE")
+                position = matching[0]
+            doc = docs[position]
+            if doc.id in seen:
+                continue
             seen.add(doc.id)
             items.append({**citation(doc), "reason": match.reason,
                           "related_question": questions[match.question_number], "evidence_line": excerpt})
