@@ -66,14 +66,17 @@ Invoke-CH4Post '/v1/laws/activity' @{ question = '조금 전에 물어본 주거
 
 ## 법령 검색 도구 실습 API
 
-`POST /v1/chatbot/ask/tools`는 실연동된 모델에 `search_housing_law` 하나를 `bind_tools`로 연결한다. 모델이 요청한 검색만 기존 법령 인덱스에서 읽기 전용으로 실행하고, 검색 결과를 같은 호출 ID의 `ToolMessage`로 다음 모델 호출에 전달한다. 검색은 요청당 최대 2회다. 최종 답변은 실제 결과로 표시한 인용 번호만 출처에 연결한다. [LangChain 도구 연동 실습](https://app.notion.com/p/421578ecea31802cab60ff1fc15ef899)
+`POST /v1/chatbot/ask/tools`는 튜터 실습의 도구 호출 흐름을 개인 법령 RAG에 적용한 API다.
+
+- **튜터 예제의 구조** · `@tool(..., args_schema=...)`로 스키마를 명시하고 `bind_tools`로 등록한다. 제한된 반복 안에서 `AIMessage`를 대화에 추가하고 `AIMessage.tool_calls`를 순회한다. 이름으로 등록된 도구를 찾아 인자로 실행한 뒤, 원래 `tool_call_id`를 넣은 `ToolMessage`를 다음 모델 요청에 전달한다. [LangChain 도구 연동 실습 4~5절](https://app.notion.com/p/421578ecea31802cab60ff1fc15ef899)
+- **개인 CH4 적용** · 실습의 예시 도구 자리에는 기존 PGVector 색인을 읽는 `search_housing_law` 하나를 연결한다. 기존 동기 FastAPI 서비스에 맞춰 `invoke`를 사용하며, 검색은 최대 2회, 도구 연동 모델 요청은 최대 3회다. 공식 청크 인용 검증, 빈 결과 보류, 호출 이력과 오류 상태는 개인 과제에서 추가했다.
 
 ```powershell
 $body = @{question = '법령 검색 도구로 주택임대차보호법 제6조의2를 조회해 묵시적 갱신 후 해지 통지의 효력 시점을 알려주세요.'} | ConvertTo-Json
 Invoke-RestMethod 'http://127.0.0.1:8520/v1/chatbot/ask/tools' -Method Post -ContentType 'application/json; charset=utf-8' -Body $body
 ```
 
-`tool_calls`에는 실제 실행한 호출의 ID·이름·검색 결과 수만 담는다. 모델의 호출이 없으면 `no_tool_call`과 빈 목록을, 근거가 확보되지 않으면 `insufficient_evidence`와 빈 출처를 반환한다. 입력 오류는 422, 색인 미준비는 409, 모델·도구 요청·인용 오류와 한도 초과는 502, 오프라인과 검색 장애는 503으로 구분한다.
+`tool_calls`에는 모델이 요청해 실제 실행한 호출의 ID·이름·검색 결과 수만 담는다. 호출이 없으면 `no_tool_call`과 빈 목록으로 종료한다. 검색 후 근거가 확보되지 않으면 `insufficient_evidence`와 빈 출처를 반환한다. 입력 오류는 422, 색인 미준비는 409, 모델·도구 요청·인용 오류와 한도 초과는 502, 오프라인과 검색 장애는 503으로 구분한다.
 
 2026-11-28에 `gpt-6-luna`와 같은 개인 PGVector 색인으로 실제 localhost HTTP를 확인했다.
 

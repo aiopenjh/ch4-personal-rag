@@ -70,9 +70,11 @@ def run_law_tools(index, question):
             results.append({**citation(doc), "citation_number": numbers[doc.id], "text": doc.page_content})
         return {"status": "found" if results else "no_results", "results": results}
 
+    tools = [search_housing_law]
+    tools_by_name = {registered.name: registered for registered in tools}
     messages = [SystemMessage(content=SYSTEM), HumanMessage(content=question)]
     try:
-        model = index.runtime.chat.bind_tools([search_housing_law])
+        model = index.runtime.chat.bind_tools(tools)
     except Exception:
         raise SharedException("모델에 법령 도구를 연결할 수 없습니다.", status_code=502,
                               error_code="LAW_TOOL_MODEL_FAILED") from None
@@ -87,6 +89,7 @@ def run_law_tools(index, question):
         if not isinstance(reply, AIMessage) or reply.invalid_tool_calls:
             raise SharedException("모델의 도구 요청 형식이 유효하지 않습니다.", status_code=502,
                                   error_code="INVALID_LAW_TOOL_CALL")
+        messages.append(reply)
         calls = reply.tool_calls
         if not calls:
             if not executed:
@@ -108,14 +111,14 @@ def run_law_tools(index, question):
         if len(executed) + len(calls) > MAX_TOOL_CALLS:
             raise SharedException("법령 검색 도구 호출 한도를 초과했습니다.", status_code=502,
                                   error_code="LAW_TOOL_CALL_LIMIT")
-        messages.append(reply)
         for call in calls:
             call_id = call.get("id")
-            if call.get("name") != TOOL_NAME or not call_id or call_id in executed_ids:
+            selected_tool = tools_by_name.get(call.get("name"))
+            if selected_tool is None or not call_id or call_id in executed_ids:
                 raise SharedException("등록된 법령 도구와 새 호출 ID가 필요합니다.", status_code=502,
                                       error_code="INVALID_LAW_TOOL_CALL")
             try:
-                output = search_housing_law.invoke(call["args"])
+                output = selected_tool.invoke(call["args"])
             except ValidationError:
                 raise SharedException("법령 도구 검색 인자가 유효하지 않습니다.", status_code=502,
                                       error_code="INVALID_LAW_TOOL_CALL") from None
@@ -125,8 +128,8 @@ def run_law_tools(index, question):
                 raise SharedException("공식 법령 색인 검색에 실패했습니다.", status_code=503,
                                       error_code="LAW_TOOL_SEARCH_FAILED") from None
             messages.append(ToolMessage(content=json.dumps(output, ensure_ascii=False),
-                                        tool_call_id=call_id, name=TOOL_NAME))
+                                        tool_call_id=call_id, name=selected_tool.name))
             executed_ids.add(call_id)
-            executed.append({"id": call_id, "name": TOOL_NAME, "result_count": len(output["results"])})
+            executed.append({"id": call_id, "name": selected_tool.name, "result_count": len(output["results"])})
 
     raise RuntimeError("Bound tool loop did not finish")
