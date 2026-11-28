@@ -68,6 +68,8 @@ summary{cursor:pointer;width:fit-content;font-size:.82rem;font-weight:750}
 .filters{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1fr);gap:10px;padding:12px 0 2px}
 .filters label{display:grid;gap:5px;min-width:0;font-size:.75rem;font-weight:700}
 .filters select,.filters input{font-size:.86rem}
+.technical label{display:flex;gap:7px;align-items:center;margin-top:10px;font-size:.82rem}
+.technical input{accent-color:var(--green)}
 .actions{border-top:1px solid var(--line);padding:13px clamp(16px,3vw,28px);display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;background:#f6f3e9;border-radius:0 0 16px 16px}
 .primary,.secondary{min-height:42px;padding:8px 15px;border-radius:7px;border:1px solid var(--green);font-weight:760;font-size:.87rem}
 .primary{background:var(--green);color:#fffdf7}
@@ -165,6 +167,11 @@ summary{cursor:pointer;width:fit-content;font-size:.82rem;font-weight:750}
             <label>최소 유사도<input id="similarity" type="number" inputmode="decimal" min="0" max="1" step="0.01" placeholder="미적용"></label>
           </div>
         </details>
+        <details id="technical-options" class="technical" hidden>
+          <summary>기술 옵션</summary>
+          <label><input id="hyde" type="checkbox" aria-describedby="hyde-note" disabled> HyDE 벡터 검색</label>
+          <p id="hyde-note" class="reply-note">일반 모드에서 쓸 수 있는 실험입니다. 답변에는 공식 조문을 사용합니다.</p>
+        </details>
       </div>
       <div class="actions">
         <button type="button" id="sync" class="secondary" hidden>오프라인 색인 준비</button>
@@ -181,12 +188,21 @@ const form = byId('chat');
 const editor = byId('question');
 const feedback = byId('feedback');
 const send = byId('send');
+const hyde = byId('hyde');
 const labels = {
   answered:'답변', partial_evidence:'일부 근거 확인', insufficient_evidence:'근거 부족',
   no_tool_call:'도구 호출 없음', offline_preview:'오프라인 검색 미리보기'
 };
 const draftKey = 'ch4-law-question';
 let offline = false;
+let hydeAvailable = false;
+
+function updateTechnicalOptions() {
+  hyde.disabled = !hydeAvailable || byId('mode-tools').checked;
+}
+for (const mode of document.querySelectorAll('input[name=mode]')) {
+  mode.addEventListener('change', updateTechnicalOptions);
+}
 
 function updateDraft() {
   byId('length').textContent = editor.value.length;
@@ -283,6 +299,13 @@ function show(question, mode, result, errorKind) {
       }
     }
   }
+  const hydeStatus = result.search_experiment?.hyde;
+  if (hydeStatus === 'applied' || hydeStatus === 'fallback') {
+    const details = add('details', '', body);
+    add('summary', '검색 실험 정보', details);
+    add('p', hydeStatus === 'applied' ? 'HyDE 벡터 검색을 적용했습니다.'
+      : '가설 문단을 만들지 못해 원래 질문으로 벡터 검색했습니다.', details, 'reply-note');
+  }
   byId('replies').prepend(box);
 }
 function errorLabel(error) {
@@ -292,6 +315,9 @@ function errorLabel(error) {
 
 api('/health').then((health) => {
   offline = !health.external_calls_enabled;
+  hydeAvailable = health.hyde_available === true;
+  byId('technical-options').hidden = !hydeAvailable;
+  updateTechnicalOptions();
   byId('server').dataset.state = offline ? 'offline' : 'live';
   byId('server').textContent = (offline ? '오프라인' : '실연동') + ' · ' + health.as_of + ' 판본';
   byId('sync').hidden = !offline;
@@ -329,6 +355,7 @@ form.addEventListener('submit', async (event) => {
   if (byId('law').value) body.law_name = byId('law').value;
   if (byId('snapshot').value) body.snapshot = byId('snapshot').value;
   if (byId('similarity').value !== '') body.min_similarity = Number(byId('similarity').value);
+  if (!tool && !hyde.disabled && hyde.checked) body.hyde = true;
 
   send.disabled = true;
   announce('공식 법령 근거를 찾고 있습니다.', 'waiting');

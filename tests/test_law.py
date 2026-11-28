@@ -1,4 +1,5 @@
 import os
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -6,8 +7,11 @@ from fastapi.testclient import TestClient
 
 from shared.core.exceptions import SharedException
 from langchain_core.documents import Document
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
 
-from shared.models import ActivityMatch, ActivityRanking, AnswerPart, CitedAnswerOutput, GroundedAnswer, SearchScope
+from shared.models import (ActivityMatch, ActivityRanking, AnswerPart, AnswerPlan, CitedAnswerOutput,
+                           EvidenceRanking, GroundedAnswer, SearchScope)
 from shared.services.law import LawCorpus, LawIndex
 from src.law_eval import compare, read_inputs
 from src.main import create_app
@@ -58,6 +62,65 @@ class LawApiTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200)
         self.assertEqual(result.json()["data"]["status"], "offline_preview")
         self.assertEqual(result.json()["data"]["sources"], [])
+        self.assertNotIn("search_experiment", result.json()["data"])
+
+    def test_hyde_is_opt_in_live_vector_input_only(self):
+        index = self.client.app.state.law
+        question = "주택임대차보호법 제2조의 적용 범위는 무엇인가요?"
+        marker = "검색에만 쓰이는 가설 문단"
+        doc_id = index.by_article[("주택임대차보호법", "제2조")][0]
+        seen_prompts = []
+
+        def draft(prompt):
+            seen_prompts.append(prompt.to_string())
+            return AIMessage(content=marker)
+
+        structured = (
+            AnswerPlan(requirements=[{"requirement": "적용 범위", "search_query": "임대차 적용 범위"}]),
+            EvidenceRanking(matches=[{"requirement_number": 1, "candidate_numbers": [1]}]),
+            GroundedAnswer(parts=[AnswerPart(requirement_number=1, text="주거용 건물에 적용합니다.", cited_numbers=[1])]),
+        )
+        runtime = SimpleNamespace(chat=RunnableLambda(draft))
+        with (patch.object(index, "runtime", runtime), patch.object(index, "_indexed", return_value=set(index.docs)),
+              patch.object(index, "_dense", return_value=[doc_id]) as dense,
+              patch.object(index, "_lexical", wraps=index._lexical) as bm25,
+              patch.object(index, "_structured", side_effect=structured) as model):
+            response = self.client.post("/v1/chatbot/ask", json={"question": question, "hyde": True})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertIn(question, seen_prompts[0])
+        self.assertNotIn(index.docs[doc_id].page_content, seen_prompts[0])
+        self.assertEqual(dense.call_args.args[0], marker)
+        self.assertEqual(bm25.call_args_list[0].args[0], question)
+        for call in model.call_args_list:
+            self.assertEqual(call.args[2]["question"], question)
+            self.assertNotIn(marker, repr(call.args[2]))
+        result = response.json()["data"]
+        self.assertEqual(result["search_experiment"], {"hyde": "applied"})
+        self.assertEqual(result["sources"][0]["chunk_id"], doc_id)
+        self.assertNotIn(marker, response.text)
+
+    def test_hyde_generation_failure_falls_back_and_offline_rejects(self):
+        question = "법령 질문"
+        index = self.client.app.state.law
+        rejected = self.client.post("/v1/chatbot/ask", json={"question": question, "hyde": True})
+        self.assertEqual((rejected.status_code, rejected.json()["code"]), (503, "HYDE_REQUIRES_LIVE"))
+
+        def failed_draft(_prompt):
+            raise RuntimeError("내부 실패")
+
+        for draft in (failed_draft, lambda _: AIMessage(content=" ")):
+            with self.subTest(draft=draft):
+                with (patch.object(index, "runtime", SimpleNamespace(chat=RunnableLambda(draft))),
+                      patch.object(index, "_indexed", return_value=set(index.docs)),
+                      patch.object(index, "_dense", return_value=[]) as dense):
+                    response = self.client.post("/v1/chatbot/ask", json={
+                        "question": question, "hyde": True, "mode": "vector_only"})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(dense.call_args.args[0], question)
+                self.assertEqual(response.json()["data"]["search_experiment"], {"hyde": "fallback"})
+                self.assertEqual(response.json()["data"]["sources"], [])
+                self.assertNotIn("내부 실패", response.text)
 
     def test_scope_and_threshold_apply_to_hybrid_results(self):
         query = "주택임대차보호법 제6조의2"

@@ -8,7 +8,9 @@ from threading import Lock
 from urllib.parse import urlsplit
 
 from langchain_core.documents import Document
+from langchain_core.prompts import PromptTemplate
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langsmith import tracing_context
 from rank_bm25 import BM25Okapi
 
 from shared.core.exceptions import SharedException
@@ -30,6 +32,12 @@ UNCONFIRMED = re.compile(
 )
 SPLITTER = RecursiveCharacterTextSplitter(
     chunk_size=1100, chunk_overlap=100, separators=["\n\n", "\n", ". ", " ", ""],
+)
+HYDE_PROMPT = PromptTemplate.from_template(
+    "다음 질문에 대해 한국어로 주거 법령 문서와 비슷한 가설 문단을 2~4문장으로 작성하세요. "
+    "질문의 대상과 적용 조건을 유지하고, 질문에 없는 조문 번호·시행일·금액을 지어내지 마세요. "
+    "질문이 주거 법령과 무관하면 억지로 주거 법령에 연결하지 마세요. 문단만 출력하세요.\n"
+    "질문: {question}\n가설 문단:"
 )
 
 
@@ -374,12 +382,34 @@ class LawIndex:
                 "sources": [{**citation(docs[n - 1]), "citation_number": n} for n in dict.fromkeys(all_numbers)],
                 "missing_requirements": missing}
 
-    def retrieve_for_answer(self, question, mode, *, dense=None, scope=None):
+    def _hyde_dense(self, question, scope):
+        if self.runtime is None:
+            raise SharedException("HyDE는 실연동 일반 답변에서 사용할 수 있습니다.", status_code=503,
+                                  error_code="HYDE_REQUIRES_LIVE")
+        self.scope_name(scope)
+        with tracing_context(enabled=False):
+            try:
+                paragraph = (HYDE_PROMPT | self.runtime.chat).invoke({"question": question}).text.strip()
+            except Exception:
+                # A failed optional generation falls back without exposing the draft or provider error.
+                paragraph = ""
+            if paragraph and len(paragraph) <= 1800:
+                return self._dense(paragraph, scope), "applied"
+        return self._dense(question, scope), "fallback"
+
+    def retrieve_for_answer(self, question, mode, *, dense=None, scope=None, hyde=False):
+        hyde_status = None
+        if hyde:
+            dense, hyde_status = self._hyde_dense(question, scope)
         if self.runtime and mode == "hybrid_rerank":
             if dense is None:
                 dense = self._dense(question, scope)
-            return self.answer_evidence(question, dense, scope)
-        return self.retrieve(question, mode, dense=dense, scope=scope), {}
+            docs, trace = self.answer_evidence(question, dense, scope)
+        else:
+            docs, trace = self.retrieve(question, mode, dense=dense, scope=scope), {}
+        if hyde_status:
+            trace["hyde"] = hyde_status
+        return docs, trace
 
     def answer(self, question, docs, *, requirements=None):
         if requirements is not None:

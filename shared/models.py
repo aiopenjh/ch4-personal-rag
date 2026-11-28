@@ -38,6 +38,7 @@ class SearchScope(RequestModel):
 class AskRequest(SearchScope):
     question: Question
     mode: EvalMode = "hybrid_rerank"
+    hyde: bool = False
 
 
 class ToolAskRequest(SearchScope):
