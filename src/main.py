@@ -11,8 +11,9 @@ from shared.core.logger import configure_logging, get_logger
 from shared.core.schemas import APIResponse
 from shared.core.vector_store import initialize_runtime
 from shared.models import (AskRequest, EvaluationRequest, IndexRequest, PreviewRequest,
-                           SavedRegressionRequest, SearchRequest, UserActivityLog)
+                           SavedRegressionRequest, SearchRequest, ToolAskRequest, UserActivityLog)
 from shared.services.law import DATA, LawCorpus, LawIndex, citation, preview
+from shared.services.law_tools import run_law_tools
 from src.law_eval import collect_live, compare as compare_modes, read_inputs, saved_runs, score_live, summarize_mode
 
 
@@ -79,6 +80,12 @@ def create_app(data_dir=None):
         docs = index.retrieve(body.query, body.mode, top_k=body.top_k)
         return ok(index, {"items": [{**citation(doc), "rank": rank} for rank, doc in enumerate(docs, 1)],
                           "mode": body.mode, "model_reranked": bool(index.runtime and body.mode == "hybrid_rerank")})
+
+    @app.post("/v1/chatbot/ask/tools")
+    def ask_tools(body: ToolAskRequest, request: Request) -> APIResponse[dict]:
+        index = request.app.state.law
+        result = run_law_tools(index, body.question)
+        return ok(index, {**result, "as_of": index.corpus.manifest["as_of"]})
 
     @app.post("/v1/laws/activity")
     def activity(body: UserActivityLog, request: Request) -> APIResponse[dict]:

@@ -33,6 +33,10 @@ class AskRequest(RequestModel):
     mode: EvalMode = "hybrid_rerank"
 
 
+class ToolAskRequest(RequestModel):
+    question: Question
+
+
 class SearchRequest(RequestModel):
     query: Question
     mode: SearchMode = "hybrid"

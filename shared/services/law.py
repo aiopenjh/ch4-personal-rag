@@ -97,6 +97,19 @@ def citation(doc):
     return doc.metadata.copy()
 
 
+def cited_answer(result, docs):
+    numbers = result.cited_numbers
+    if not numbers and result.answer == NO_EVIDENCE:
+        return {"status": "insufficient_evidence", "answer": NO_EVIDENCE, "sources": []}
+    marked = {int(value) for value in re.findall(r"\[(\d+)\]", result.answer)}
+    if (not numbers or result.answer == NO_EVIDENCE or len(numbers) != len(set(numbers))
+            or marked != set(numbers) or any(n > len(docs) for n in numbers)):
+        raise SharedException("답변 인용 번호를 실제 검색 청크에 연결할 수 없습니다.", status_code=502,
+                              error_code="INVALID_LAW_CITATION")
+    return {"status": "answered", "answer": result.answer,
+            "sources": [{**citation(docs[n - 1]), "citation_number": n} for n in numbers]}
+
+
 def _rrf(lexical, dense):
     scores = {}
     for items, weight in ((lexical, 0.55), (dense, 0.45)):
@@ -344,16 +357,7 @@ class LawIndex:
             "각 핵심 주장 끝에 실제 근거의 [번호]를 표시하고 적용 조건·예외·수치 단위를 보존한다. "
             "필수 근거가 없거나 스냅샷 밖 날짜·자료를 묻는다면 추정하지 않고 "
             f"answer는 '{NO_EVIDENCE}', cited_numbers는 []를 반환한다.", payload, "LAW_ANSWER_FAILED")
-        numbers = result.cited_numbers
-        if not numbers and result.answer == NO_EVIDENCE:
-            return {"status": "insufficient_evidence", "answer": NO_EVIDENCE, "sources": []}
-        marked = {int(value) for value in re.findall(r"\[(\d+)\]", result.answer)}
-        if (not numbers or result.answer == NO_EVIDENCE or len(numbers) != len(set(numbers))
-                or marked != set(numbers) or any(n > len(docs) for n in numbers)):
-            raise SharedException("답변 인용 번호를 실제 검색 청크에 연결할 수 없습니다.", status_code=502,
-                                  error_code="INVALID_LAW_CITATION")
-        return {"status": "answered", "answer": result.answer,
-                "sources": [{**citation(docs[n - 1]), "citation_number": n} for n in numbers]}
+        return cited_answer(result, docs)
 
     def activity(self, request):
         question = request.question

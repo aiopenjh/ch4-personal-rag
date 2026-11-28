@@ -64,6 +64,27 @@ Invoke-CH4Post '/v1/laws/activity' @{ question = '조금 전에 물어본 주거
 
 실측에서는 같은 합성 질문에 묵시적 갱신·해지 이력을 주면 **주택임대차보호법 제6조의2**, 신고 금액·기한 이력을 주면 **부동산 거래신고 등에 관한 법률 제6조의2**가 각각 1위였다. 두 응답 모두 키워드·시맨틱 질의를 반환하는 경로를 실행했다.
 
+## 법령 검색 도구 실습 API
+
+`POST /v1/chatbot/ask/tools`는 실연동된 모델에 `search_housing_law` 하나를 `bind_tools`로 연결한다. 모델이 요청한 검색만 기존 법령 인덱스에서 읽기 전용으로 실행하고, 검색 결과를 같은 호출 ID의 `ToolMessage`로 다음 모델 호출에 전달한다. 검색은 요청당 최대 2회다. 최종 답변은 실제 결과로 표시한 인용 번호만 출처에 연결한다. [LangChain 도구 연동 실습](https://app.notion.com/p/421578ecea31802cab60ff1fc15ef899)
+
+```powershell
+$body = @{question = '법령 검색 도구로 주택임대차보호법 제6조의2를 조회해 묵시적 갱신 후 해지 통지의 효력 시점을 알려주세요.'} | ConvertTo-Json
+Invoke-RestMethod 'http://127.0.0.1:8520/v1/chatbot/ask/tools' -Method Post -ContentType 'application/json; charset=utf-8' -Body $body
+```
+
+`tool_calls`에는 실제 실행한 호출의 ID·이름·검색 결과 수만 담는다. 모델의 호출이 없으면 `no_tool_call`과 빈 목록을, 근거가 확보되지 않으면 `insufficient_evidence`와 빈 출처를 반환한다. 입력 오류는 422, 색인 미준비는 409, 모델·도구 요청·인용 오류와 한도 초과는 502, 오프라인과 검색 장애는 503으로 구분한다.
+
+2026-11-28에 `gpt-6-luna`와 같은 개인 PGVector 색인으로 실제 localhost HTTP를 확인했다.
+
+| 요청 | HTTP / 응답 | 검색 실행 / 반환 | 다음 모델 요청 |
+| --- | --- | --- | --- |
+| 묵시적 갱신 후 해지 효력 | 200 / `answered`, 3개월과 공식 조문 인용 | 1회 / 1건 | 같은 호출 ID의 `ToolMessage` 포함 |
+| 수집판에 없는 조문 정확 조회 | 200 / `insufficient_evidence`, 출처 0건 | 1회 / 0건 | 같은 ID의 빈 결과 `ToolMessage` 포함 |
+| 법령 조회가 필요 없는 인사 | 200 / `no_tool_call`, 출처 0건 | 0회 / 0건 | 첫 모델 응답에서 종료 |
+
+빈 질문의 422도 확인했다. 검색 전후 색인 행은 1,241개였고, 기존 골든 결과 파일을 사용한 회귀 API는 200과 9쌍을 반환했다. 실제 호출 증빙은 로컬 `evidence/law_tool_http_live.json`에 보존했다. [인용한 공식 시행판본](https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=276291&ancYnChk=0&efYd=20260102#J6:2)
+
 ## 법령 실측
 
 색인 동기화를 마친 CH4 실연동 터미널에서 별도 로컬 파일로 실행한다. 현재 문항은 정확한 조문 3개, 단일 근거 3개, 복수 근거 3개이며, 각 기준의 문구가 공식 조문과 해당 청크에 들어있는지 먼저 검증한다. 두 모드는 같은 질문의 벡터 검색을 공유한다. 답변 생성에는 해당 검색 모드의 상위 5개 본문만 전달하고 골든 정답은 RAGAS 채점 입력에 사용한다. [개인 법령 골든 QA](data/law_golden_qa.json)
