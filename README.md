@@ -9,7 +9,7 @@ CH4의 공통 API, 문서 챗봇, 상품 추천, RAG 평가를 하나의 개인 
 | 과제 | 구현·검증 범위 | 실측·실행 증빙 | 미완료 |
 | --- | --- | --- | --- |
 | 1. FastAPI 공통 인프라 | `lifespan`, `APIResponse`, 표준 400·422·500 응답, 공통 모델·DB 인터페이스 | 별도 실연동으로 PGVector·채팅·임베딩 시작 확인, Swagger·표준 422 실제 HTTP 확인 | 제출용 화면 캡처 |
-| 2. 문서 챗봇 | 청킹 미리보기, 해시 기반 증분 적재, 부서·검색 임계치, 구조화 인용과 근거 부족 처리 | 가상 문서의 재적재 스킵, 오래된 청크 제거, 출처 검증을 오프라인에서 확인 | 실제 DB에서의 증분·필터 검증, 실제 LLM 구조화 응답과 원문 출처 증빙 |
+| 2. 문서 챗봇 | 청킹 비교, 전용 PGVector의 해시 기반 증분 적재, 부서·유사도 필터, 구조화 인용 | 가상 규정으로 실제 HTTP 적재·스킵·이전 청크 제거·부서 격리·인용 확인 | 제출용 화면 캡처 |
 | 3. 활동로그 상품 추천 | 모델코드 토큰화, BM25·벡터의 RRF 결합, 활동로그의 키워드·시맨틱 질의와 규칙 기반 추천 예제 | 평가 CLI가 공식 상품 1,000건의 PGVector 색인, BM25 검색과 LLM 재정렬을 사용 | 공식 카탈로그 동기화·모델코드 1위 검색·활동로그 기반 개인화 추천을 실제 HTTP로 검증하고 증빙 |
 | 4. RAGAS 평가·회귀 | 골든 QA 9문항, 동일 문항의 두 모드 상위 5개·답변 수집, 지표별 실패 진단과 회귀 판정 | CLI에서 RAGAS 4지표 72개, 결측 0건, 평균 지표 기준 회귀 통과 | `/v1/evaluations/dataset`, `/run`, `/regression`의 실제 데이터·평가기 연결과 실행 캡처 |
 
@@ -55,6 +55,20 @@ CH4 전용 DB를 실행하고 `vector` 확장을 준비한다. `uv sync --extra 
 | `CH4_CHAT_MODEL`, `CH4_EMBEDDING_MODEL` | 해당 드라이버에서 사용할 모델 이름 |
 
 위 값을 같은 터미널에 설정하고 오프라인 실행과 같은 `uvicorn` 명령으로 시작한다. 시작 시 DB와 `vector` 확장을 확인한 뒤, 학습용 짧은 문구로 채팅·임베딩을 각각 1회 확인한다. 검증한 HTTP 결과는 `/health` 200 (`backend=pgvector`, `embedding_dimensions=1536`), `/docs` 200, OpenAPI의 과제 경로 9개, 빈 질문의 표준 422다.
+
+#### 문서 챗봇 확인
+
+```powershell
+$base = 'http://127.0.0.1:8520'
+$doc = @{doc_id='CH4-README-POLICY'; title='가상 상담 규정'; department='실습상담팀'; text='상담 예약은 희망 시간을 상담 예약표에 적어 신청합니다.'}
+$body = @{documents=@($doc)} | ConvertTo-Json -Depth 4
+Invoke-RestMethod -Method Post "$base/v1/chatbot/chunks/preview" -ContentType 'application/json; charset=utf-8' -Body (@{text=($doc.text * 8); small_chunk_size=40; large_chunk_size=90; chunk_overlap=5} | ConvertTo-Json)
+Invoke-RestMethod -Method Post "$base/v1/chatbot/documents/index" -ContentType 'application/json; charset=utf-8' -Body $body
+Invoke-RestMethod -Method Post "$base/v1/chatbot/documents/index" -ContentType 'application/json; charset=utf-8' -Body $body
+Invoke-RestMethod -Method Post "$base/v1/chatbot/ask" -ContentType 'application/json; charset=utf-8' -Body (@{question='상담 예약은 어디에 희망 시간을 적나요?'; department=$doc.department; score_threshold=0.1} | ConvertTo-Json)
+```
+
+빈 검증 문서 ID에서 첫 적재 1개, 두 번째 스킵 1개, 실제 답변의 청크 인용 1개를 확인했다. 임계치 1.0에서는 출처가 비었다. 문서의 내용과 부서를 바꾸면 이전 청크 1개가 제거되고 이전 부서에는 출처가 반환되지 않는다. 애플리케이션 재시작 후 변경된 문서를 다시 보내도 스킵되는 것을 확인했다.
 
 ## 공식 상품 골든 QA 재현
 

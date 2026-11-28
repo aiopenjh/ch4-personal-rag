@@ -15,7 +15,7 @@ from shared.core.vector_store import get_vector_store, initialize_runtime
 from shared.models import (AskRequest, CatalogRequest, EvaluationRequest, IndexRequest,
                            KoreanProductMetadata, PolicyDocument, PreviewRequest, RegressionRequest,
                            SearchRequest, UserActivityLog)
-from shared.services.chatbot import PolicyIndex, preview
+from shared.services.chatbot import PgPolicyIndex, PolicyIndex, preview
 from shared.services.evaluation import collect, regression
 from shared.services.recommend import Catalog
 from shared.services.samples import prepare_samples
@@ -42,7 +42,7 @@ def create_app(data_dir: Path | None = None):
                 raise RuntimeError("CH4 전용 DB 및 로컬 모델 설정 초기화에 실패했습니다.") from None
         prepare_samples(data_dir)
         app.state.services = SimpleNamespace(
-            policies=PolicyIndex(get_vector_store(settings.chatbot_collection)),
+            policies=PgPolicyIndex(runtime) if runtime else PolicyIndex(get_vector_store(settings.chatbot_collection)),
             catalog=Catalog(get_vector_store(settings.recommend_collection)))
         app.state.data_dir = data_dir
         app.state.runtime = runtime
@@ -56,8 +56,8 @@ def create_app(data_dir: Path | None = None):
     app = FastAPI(title="CH4 개인 RAG", lifespan=lifespan)
     register_exception_handlers(app)
 
-    def ok(data):
-        return APIResponse.ok({"execution": settings.execution, **data})
+    def ok(data, *, live=False):
+        return APIResponse.ok({"execution": "live" if live else settings.execution, **data})
 
     def read_sample(name):
         return json.loads((app.state.data_dir / name).read_text(encoding="utf-8"))
@@ -78,11 +78,11 @@ def create_app(data_dir: Path | None = None):
         docs = request.documents
         if docs is None:
             docs = [PolicyDocument.model_validate(row) for row in read_sample("offline_policies.json")]
-        return ok(app.state.services.policies.index(docs))
+        return ok(app.state.services.policies.index(docs), live=app.state.runtime is not None)
 
     @app.post("/v1/chatbot/ask")
     def ask(request: AskRequest) -> APIResponse[dict]:
-        return ok(app.state.services.policies.ask(request))
+        return ok(app.state.services.policies.ask(request), live=app.state.runtime is not None)
 
     @app.post("/v1/recommend/catalog/sync")
     def catalog_sync(request: CatalogRequest) -> APIResponse[dict]:
