@@ -42,9 +42,8 @@ UNCONFIRMED = re.compile(
     r"^(?:제시된|제공된|수집한|주어진)\s*(?:공식\s*)?(?:조문|자료|문맥|법령|근거)"
     r"[^.?!\n]{0,180}(?:확인(?:되지|할 수)\s*없|정(?:해져|해|하)\s*있지\s*않|지정되어\s*있지\s*않|없(?:어|습|다))"
 )
-SPLITTER = RecursiveCharacterTextSplitter(
-    chunk_size=1100, chunk_overlap=100, separators=["\n\n", "\n", ". ", " ", ""],
-)
+CHUNK_SEPARATORS = ["\n\n", "\n", ". ", " ", ""]
+SPLITTER = RecursiveCharacterTextSplitter(chunk_size=1100, chunk_overlap=100, separators=CHUNK_SEPARATORS)
 HYDE_PROMPT = PromptTemplate.from_template(
     "다음 질문에 대해 한국어로 주거 법령 문서와 비슷한 가설 문단을 2~4문장으로 작성하세요. "
     "질문의 대상과 적용 조건을 유지하고, 질문에 없는 조문 번호·시행일·금액을 지어내지 마세요. "
@@ -85,9 +84,9 @@ class LawCorpus:
             keys.add(key)
             articles[row_id] = row
             metadata = {field: value for field, value in row.items() if field != "text"}
+            prefix = f"{row['law_name']} {row['article']} {row['heading']}".strip()
             for order, text in enumerate(SPLITTER.split_text(row["text"]), 1):
                 chunk_id = f"{row_id}:{order}"
-                prefix = f"{row['law_name']} {row['article']} {row['heading']}".strip()
                 documents[chunk_id] = Document(id=chunk_id, page_content=f"{prefix}\n{text}",
                     metadata={**metadata, "chunk_id": chunk_id, "chunk_number": order})
         if len(articles) != manifest["articles"] or not documents:
@@ -104,7 +103,7 @@ def preview(request):
     result = {}
     for name, size in (("small", request.small_chunk_size), ("large", request.large_chunk_size)):
         split = RecursiveCharacterTextSplitter(chunk_size=size, chunk_overlap=request.chunk_overlap,
-            separators=["\n\n", "\n", ". ", " ", ""]).split_text(request.text)
+            separators=CHUNK_SEPARATORS).split_text(request.text)
         result[name] = {"chunk_size": size, "count": len(split), "samples": split[:3]}
     return result
 

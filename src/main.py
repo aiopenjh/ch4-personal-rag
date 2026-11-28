@@ -19,6 +19,22 @@ from shared.services.law_tools import run_law_tools
 from src.law_eval import collect_live, compare as compare_modes, read_inputs, saved_runs, score_live, summarize_mode
 
 
+def _answer_chat_question(index, body, answer_question, **stopped_fields):
+    result = index.screen_question(body.question, body, confirmed_lease=body.confirmed_lease)
+    if result is not None:
+        return {**result, **stopped_fields}
+    return answer_question(index, body.resolved_question(), scope=body)
+
+
+def _answer_search(index, question, *, scope):
+    index.require_index()
+    docs, trace = index.retrieve_for_answer(question, scope.mode, scope=scope, hyde=scope.hyde)
+    answer = index.answer(question, docs, requirements=trace.get("requirements"))
+    if scope.hyde:
+        return {**answer, "search_experiment": {"hyde": trace["hyde"]}}
+    return answer
+
+
 def create_app(data_dir=None):
     @asynccontextmanager
     async def lifespan(app):
@@ -84,14 +100,7 @@ def create_app(data_dir=None):
     @app.post("/v1/chatbot/ask")
     def ask(body: AskRequest, request: Request) -> APIResponse[dict]:
         index = request.app.state.law
-        answer = index.screen_question(body.question, body, confirmed_lease=body.confirmed_lease)
-        if answer is None:
-            index.require_index()
-            question = body.resolved_question()
-            docs, trace = index.retrieve_for_answer(question, body.mode, scope=body, hyde=body.hyde)
-            answer = index.answer(question, docs, requirements=trace.get("requirements"))
-            if body.hyde:
-                answer = {**answer, "search_experiment": {"hyde": trace["hyde"]}}
+        answer = _answer_chat_question(index, body, _answer_search)
         return ok(index, {**answer, "as_of": index.corpus.manifest["as_of"], "mode": body.mode})
 
     @app.post("/v1/laws/search")
@@ -106,11 +115,7 @@ def create_app(data_dir=None):
     @app.post("/v1/chatbot/ask/tools")
     def ask_tools(body: ToolAskRequest, request: Request) -> APIResponse[dict]:
         index = request.app.state.law
-        result = index.screen_question(body.question, body, confirmed_lease=body.confirmed_lease)
-        if result is None:
-            result = run_law_tools(index, body.resolved_question(), scope=body)
-        else:
-            result["tool_calls"] = []
+        result = _answer_chat_question(index, body, run_law_tools, tool_calls=[])
         return ok(index, {**result, "as_of": index.corpus.manifest["as_of"]})
 
     @app.post("/v1/laws/activity")
