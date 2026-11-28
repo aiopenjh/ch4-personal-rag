@@ -1,1 +1,2 @@
-data/korean_products.json text eol=lf
+data/housing_laws.jsonl text eol=lf
+data/law_golden_qa.json text eol=lf

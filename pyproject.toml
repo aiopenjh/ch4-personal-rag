@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-catalog-eval = [
+law-eval = [
     "ragas==0.4.4",
     "datasets==5.2.0",
     "langchain-postgres==0.0.19",

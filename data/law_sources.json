@@ -1,0 +1,195 @@
+{
+  "as_of": "2026-11-28",
+  "publisher": "국가법령정보센터",
+  "articles": 992,
+  "sha256": "7fc2e827b59fedda974429bc78c9e8dc694dd2a97c61fb7d53ae09fad793865f",
+  "sources": [
+    {
+      "law_name": "주택임대차보호법",
+      "version": "276291",
+      "effective_on": "2026-01-02",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=276291&ancYnChk=0&efYd=20260102",
+      "active_articles": 41,
+      "excluded": {
+        "repealed": 1,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "주택임대차보호법 시행령",
+      "version": "287183",
+      "effective_on": "2026-07-01",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=287183&ancYnChk=0&efYd=20260701",
+      "active_articles": 36,
+      "excluded": {
+        "repealed": 0,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "부동산 거래신고 등에 관한 법률",
+      "version": "259641",
+      "effective_on": "2024-05-17",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=259641&ancYnChk=0&efYd=20240517",
+      "active_articles": 36,
+      "excluded": {
+        "repealed": 0,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "부동산 거래신고 등에 관한 법률 시행령",
+      "version": "290839",
+      "effective_on": "2026-10-01",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=290839&ancYnChk=0&efYd=20261001",
+      "active_articles": 28,
+      "excluded": {
+        "repealed": 1,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "부동산 거래신고 등에 관한 법률 시행규칙",
+      "version": "283339",
+      "effective_on": "2026-02-10",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=283339&ancYnChk=0&efYd=20260210",
+      "active_articles": 28,
+      "excluded": {
+        "repealed": 2,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "민간임대주택에 관한 특별법",
+      "version": "276995",
+      "effective_on": "2026-01-02",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=276995&ancYnChk=0&efYd=20260102",
+      "active_articles": 89,
+      "excluded": {
+        "repealed": 0,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "민간임대주택에 관한 특별법 시행령",
+      "version": "291499",
+      "effective_on": "2026-10-27",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=291499&ancYnChk=0&efYd=20261027",
+      "active_articles": 78,
+      "excluded": {
+        "repealed": 1,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "민간임대주택에 관한 특별법 시행규칙",
+      "version": "291515",
+      "effective_on": "2026-10-27",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=291515&ancYnChk=0&efYd=20261027",
+      "active_articles": 52,
+      "excluded": {
+        "repealed": 0,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "공공주택 특별법",
+      "version": "289289",
+      "effective_on": "2026-09-08",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=289289&ancYnChk=0&efYd=20260908",
+      "active_articles": 117,
+      "excluded": {
+        "repealed": 2,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "공공주택 특별법 시행령",
+      "version": "291909",
+      "effective_on": "2026-11-17",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=291909&ancYnChk=0&efYd=20261117",
+      "active_articles": 86,
+      "excluded": {
+        "repealed": 1,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "공공주택 특별법 시행규칙",
+      "version": "291921",
+      "effective_on": "2026-11-13",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=291921&ancYnChk=0&efYd=20261113",
+      "active_articles": 72,
+      "excluded": {
+        "repealed": 2,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "전세사기피해자 지원 및 주거안정에 관한 특별법",
+      "version": "285963",
+      "effective_on": "2026-11-13",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=285963&ancYnChk=0&efYd=20261113",
+      "active_articles": 53,
+      "excluded": {
+        "repealed": 0,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "전세사기피해자 지원 및 주거안정에 관한 특별법 시행령",
+      "version": "291183",
+      "effective_on": "2026-11-13",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=291183&ancYnChk=0&efYd=20261113",
+      "active_articles": 11,
+      "excluded": {
+        "repealed": 0,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "주거기본법",
+      "version": "280141",
+      "effective_on": "2026-06-03",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=280141&ancYnChk=0&efYd=20260603",
+      "active_articles": 26,
+      "excluded": {
+        "repealed": 0,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "주택공급에 관한 규칙",
+      "version": "292055",
+      "effective_on": "2026-11-24",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=292055&ancYnChk=0&efYd=20261124",
+      "active_articles": 88,
+      "excluded": {
+        "repealed": 2,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "주택법",
+      "version": "289171",
+      "effective_on": "2026-09-08",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=289171&ancYnChk=0&efYd=20260908",
+      "active_articles": 125,
+      "excluded": {
+        "repealed": 0,
+        "future_annotation": 0
+      }
+    },
+    {
+      "law_name": "주거급여법",
+      "version": "250087",
+      "effective_on": "2023-10-19",
+      "source_url": "https://www.law.go.kr/LSW/lsInfoR.do?lsiSeq=250087&ancYnChk=0&efYd=20231019",
+      "active_articles": 26,
+      "excluded": {
+        "repealed": 0,
+        "future_annotation": 0
+      }
+    }
+  ]
+}

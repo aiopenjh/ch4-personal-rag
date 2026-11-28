@@ -7,9 +7,6 @@ from urllib.parse import urlsplit
 @dataclass(frozen=True)
 class Settings:
     execution: str = "offline_synthetic"
-    chatbot_collection: str = "ch4_personal_policy_offline"
-    recommend_collection: str = "ch4_personal_catalog_offline"
-    batch_size: int = 100
 
 
 settings = Settings()
@@ -28,7 +25,7 @@ class LiveSettings:
     def from_env(cls):
         names = ("CH4_DATABASE_URL", "CH4_CHAT_CLASS", "CH4_CHAT_MODEL",
                  "CH4_EMBEDDING_CLASS", "CH4_EMBEDDING_MODEL")
-        values = [os.getenv(name, "").strip() for name in names]
+        values = [os.getenv(name, "gpt-6-luna" if name == "CH4_CHAT_MODEL" else "").strip() for name in names]
         missing = [name for name, value in zip(names, values, strict=True) if not value]
         if missing:
             raise ValueError("필수 환경변수 누락: " + ", ".join(missing))

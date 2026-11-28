@@ -16,7 +16,7 @@ from shared.core.config import LiveSettings, personal_database_url
 
 
 def tokenize(text: str) -> list[str]:
-    """전체 복합 코드·구성 토큰을 함께 유지. 한글 n-gram은 오프라인 실험용이다."""
+    """한글 단어와 부분 토큰을 검색에 함께 사용한다."""
     words = re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+|[가-힣]+|[a-z0-9]+", text.lower())
     result = list(words)
     for word in words:
@@ -116,7 +116,7 @@ def initialize_runtime(config: LiveSettings) -> LiveRuntime:
     embeddings = get_embeddings(config)
     vector = embeddings.embed_query("CH4 학습용 임베딩 연결 확인")
     if len(vector) != 1536 or not all(math.isfinite(value) for value in vector):
-        raise ValueError("상품 색인과 호환되는 유한한 1536차원 벡터가 필요합니다.")
+        raise ValueError("법령 색인과 호환되는 유한한 1536차원 벡터가 필요합니다.")
     if not chat.invoke("CH4 학습용 연결 확인입니다. OK만 출력하세요.").content:
         raise ValueError("채팅 모델 연결 확인에 실패했습니다.")
     return LiveRuntime(config, chat, embeddings, len(vector))
