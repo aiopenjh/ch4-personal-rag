@@ -115,17 +115,53 @@ class PolicyIndex:
 
 
 class PgPolicyIndex:
-    def __init__(self, store, model):
+    def __init__(self, store, runtime):
         self.store = store
-        self.model = model
+        self.runtime = runtime
+
+    @staticmethod
+    def _fetch_existing_hashes(conn, collection_id, doc_ids):
+        return {key: (digest, embedding_model) for key, digest, embedding_model in conn.execute(
+            """SELECT id, cmetadata->>'content_hash', cmetadata->>'embedding_model'
+            FROM langchain_pg_embedding WHERE collection_id = %s AND cmetadata->>'doc_id' = ANY(%s)""",
+            (collection_id, doc_ids))}
 
     def index(self, documents):
         validate_documents(documents)
-        chunks = {doc.id: doc for item in documents for doc in policy_chunks(item)}
-        return self.store.replace_document_chunks([item.doc_id for item in documents], chunks)
+        collection = self.store.collection_name
+        model = self.runtime.config.embedding_model
+        doc_ids = sorted(item.doc_id for item in documents)
+        chunks = {f"{collection}:{doc.id}": doc for item in documents for doc in policy_chunks(item)}
+        with self.runtime.connect() as conn:
+            # Serialize same-document updates and publish replacements and deletions together.
+            for doc_id in doc_ids:
+                conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{collection}:{doc_id}",))
+            collection_id = conn.execute("SELECT uuid FROM langchain_pg_collection WHERE name = %s",
+                                         (collection,)).fetchone()[0]
+            existing = self._fetch_existing_hashes(conn, collection_id, doc_ids)
+            pending = [(key, doc) for key, doc in chunks.items()
+                       if existing.get(key) != (doc.metadata["content_hash"], model)]
+            if pending:
+                vectors = self.runtime.embeddings.embed_documents([doc.page_content for _, doc in pending])
+                with conn.cursor() as cursor:
+                    cursor.executemany(
+                        """INSERT INTO langchain_pg_embedding (id, collection_id, document, cmetadata, embedding)
+                        VALUES (%s, %s, %s, %s::jsonb, %s::vector)
+                        ON CONFLICT (id) DO UPDATE SET document = excluded.document,
+                            cmetadata = excluded.cmetadata, embedding = excluded.embedding""",
+                        [(key, collection_id, doc.page_content, json.dumps(dict(doc.metadata, embedding_model=model)),
+                          json.dumps(vector, allow_nan=False)) for (key, doc), vector in zip(pending, vectors, strict=True)])
+            removed = set(existing) - chunks.keys()
+            if removed:
+                conn.execute("DELETE FROM langchain_pg_embedding WHERE collection_id = %s AND id = ANY(%s)",
+                             (collection_id, list(removed)))
+        return {"indexed_chunks": len(pending), "skipped_chunks": len(chunks) - len(pending),
+                "deleted_chunks": len(removed)}
 
     def ask(self, request):
         hits = self.store.similarity_search_with_score(request.question, k=request.top_k,
-                                                       filter={"department": request.department})
-        docs = [doc for doc, score in hits if score >= request.score_threshold]
-        return generate_cited_answer(request.question, docs, self.model)
+            filter={"department": request.department, "embedding_model": self.runtime.config.embedding_model})
+        docs = [Document(page_content=doc.page_content,
+                         metadata={key: value for key, value in doc.metadata.items() if key != "embedding_model"})
+                for doc, distance in hits if 1 - distance >= request.score_threshold]
+        return generate_cited_answer(request.question, docs, self.runtime.chat)

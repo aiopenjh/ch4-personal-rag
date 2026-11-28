@@ -6,10 +6,10 @@ from langchain_core.documents import Document
 from rank_bm25 import BM25Okapi
 
 from shared.core.exceptions import SharedException
-from shared.core.vector_store import tokenize
+from shared.core.vector_store import get_vector_store, tokenize
 from shared.models import KoreanProductMetadata, RewrittenQueryOutput, RerankOutput
 
-CATALOG_TABLE = "ch4_personal_catalog_v1"
+CATALOG_COLLECTION = "korean_products"
 
 
 def weighted_rrf(lists, weights=(0.5, 0.5), c=60):
@@ -25,49 +25,54 @@ def product_text(row):
             f"가격: {row['price']}원 | 사양: {row['specs']} | {row['description']}")
 
 
+def product_metadata(row):
+    return KoreanProductMetadata(product_id=row["product_id"], name=row["title"], model_code=row["model_code"],
+                                 category=row["category"], price=row["price"],
+                                 description=row["description"], spec=row["specs"])
+
+
 def catalog_tokens(text):
-    return re.findall(r"[a-z0-9]+(?:[-/][a-z0-9]+)*|[가-힣]+", text.lower())
+    words = re.findall(r"[a-z0-9]+(?:[-/][a-z0-9]+)*|[가-힣]+", text.lower())
+    return [part for word in words for part in dict.fromkeys([word, *re.split(r"[-/]", word)])]
 
 
 def catalog_fingerprint(model, product):
     metadata = json.dumps(product, ensure_ascii=False, sort_keys=True)
-    return hashlib.sha256(f"{model}:{metadata}".encode()).hexdigest(), metadata
+    return hashlib.sha256(f"{model}:{metadata}".encode()).hexdigest()
 
 
-def initialize_catalog(conn):
-    if conn.execute("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')").fetchone() != (True,):
-        raise RuntimeError("The designated personal DB requires an existing vector extension.")
-    conn.execute(f"""CREATE TABLE IF NOT EXISTS {CATALOG_TABLE} (
-        id text PRIMARY KEY, fingerprint text NOT NULL, metadata jsonb NOT NULL,
-        body text NOT NULL, embedding vector(1536) NOT NULL)""")
-    conn.commit()
+def catalog_store(runtime):
+    return get_vector_store(CATALOG_COLLECTION, runtime)
 
 
-def sync_catalog(conn, embed_batch, model, products):
-    existing = dict(conn.execute(f"SELECT id, fingerprint FROM {CATALOG_TABLE}").fetchall())
+def catalog_vector_id(product_id):
+    return f"{CATALOG_COLLECTION}:{product_id}"
+
+
+def catalog_fingerprints(store, ids):
+    documents = store.get_by_ids([catalog_vector_id(key) for key in ids])
+    return {doc.metadata["product_id"]: doc.metadata.get("fingerprint") for doc in documents}
+
+
+def sync_catalog(store, model, products):
+    existing = catalog_fingerprints(store, products)
     pending = []
     for key, product in products.items():
-        fingerprint, metadata = catalog_fingerprint(model, product)
+        fingerprint = catalog_fingerprint(model, product)
         if existing.get(key) != fingerprint:
-            pending.append((key, fingerprint, metadata, product_text(product)))
+            pending.append(Document(id=catalog_vector_id(key), page_content=product_text(product),
+                                    metadata={**product_metadata(product).model_dump(), "fingerprint": fingerprint}))
     sizes = []
     for offset in range(0, len(pending), 100):
         batch = pending[offset:offset + 100]
-        vectors = embed_batch([row[3] for row in batch])
-        with conn.cursor() as cursor:
-            cursor.executemany(f"""INSERT INTO {CATALOG_TABLE} VALUES (%s,%s,%s::jsonb,%s,%s::vector)
-                ON CONFLICT (id) DO UPDATE SET fingerprint=excluded.fingerprint,
-                metadata=excluded.metadata, body=excluded.body, embedding=excluded.embedding""",
-                [(*row, vector) for row, vector in zip(batch, vectors, strict=True)])
-        conn.commit()
+        store.add_documents(batch, ids=[doc.id for doc in batch])
         sizes.append(len(batch))
     return {"indexed": len(pending), "skipped": len(products) - len(pending), "batches": sizes}
 
 
-def ranked_products(conn, vector, question, ids, texts, bm25):
-    dense = [row[0] for row in conn.execute(
-        f"SELECT id FROM {CATALOG_TABLE} WHERE id = ANY(%s) ORDER BY embedding <=> %s::vector, id LIMIT 20",
-        (ids, vector)).fetchall()]
+def ranked_products(store, vector, question, ids, texts, bm25, filters=None):
+    dense = [doc.metadata["product_id"] for doc, _ in store.similarity_search_with_score_by_vector(
+        vector, k=20, filter={"product_id": {"$in": ids}, **(filters or {})})]
     query_tokens = catalog_tokens(question)
     wanted = set(query_tokens)
     scores = bm25.get_scores(query_tokens)
@@ -81,43 +86,36 @@ class PgCatalog:
         self.runtime = runtime
         self.products = products
         self.model = runtime.config.embedding_model
-        with runtime.connect() as conn:
-            initialize_catalog(conn)
+        self.store = catalog_store(runtime)
 
     def sync(self):
-        def embed_batch(texts):
-            return [json.dumps(v, allow_nan=False) for v in self.runtime.embeddings.embed_documents(texts)]
-
-        with self.runtime.connect() as conn:
-            result = sync_catalog(conn, embed_batch, self.model, self.products)
+        result = sync_catalog(self.store, self.model, self.products)
         return {"input_items": len(self.products), "indexed_items": result["indexed"],
                 "skipped_items": result["skipped"], "batch_sizes": result["batches"],
                 "catalog_size": len(self.products)}
 
     def search(self, keyword, semantic=None, *, category=None, budget=None, k=5):
-        with self.runtime.connect() as conn:
-            products = {pid: row for pid, fingerprint, row in conn.execute(
-                f"SELECT id, fingerprint, metadata FROM {CATALOG_TABLE} ORDER BY id")
-                if pid in self.products and fingerprint == catalog_fingerprint(self.model, self.products[pid])[0]
-                and (category is None or row["category"] == category)
-                and (budget is None or row["price"] <= budget)}
-            if not products:
-                return []
-            ids = list(products)
-            texts = [catalog_tokens(product_text(products[pid])) for pid in ids]
-            bm25 = BM25Okapi(texts)
-            vector = json.dumps(self.runtime.embeddings.embed_query(semantic or keyword), allow_nan=False)
-            _, hybrid = ranked_products(conn, vector, keyword, ids, texts, bm25)
+        saved = catalog_fingerprints(self.store, self.products)
+        products = {pid: row for pid, row in self.products.items()
+                    if saved.get(pid) == catalog_fingerprint(self.model, row)
+                    and (category is None or row["category"] == category)
+                    and (budget is None or row["price"] <= budget)}
+        if not products:
+            return []
+        filters = {}
+        if category is not None:
+            filters["category"] = category
+        if budget is not None:
+            filters["price"] = {"$lte": budget}
+        ids = sorted(products)
+        texts = [catalog_tokens(product_text(products[pid])) for pid in ids]
+        bm25 = BM25Okapi(texts)
+        vector = self.runtime.embeddings.embed_query(semantic or keyword)
+        _, hybrid = ranked_products(self.store, vector, keyword, ids, texts, bm25, filters)
         wanted_codes = set(catalog_tokens(keyword))
         exact = [pid for pid in ids if products[pid]["model_code"].lower() in wanted_codes]
         ordered = list(dict.fromkeys(exact + hybrid))
-        return [self._item(products[pid]) for pid in ordered[:k]]
-
-    @staticmethod
-    def _item(row):
-        return KoreanProductMetadata(product_id=row["product_id"], name=row["title"], model_code=row["model_code"],
-                                     category=row["category"], price=row["price"],
-                                     description=row["description"], spec=row["specs"])
+        return [product_metadata(products[pid]) for pid in ordered[:k]]
 
     def personalized(self, activity):
         clicks = [self.products[pid]["model_code"] for pid in activity.clicked_product_ids[-3:] if pid in self.products]

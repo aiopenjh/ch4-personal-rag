@@ -45,13 +45,13 @@ def create_app(data_dir: Path | None = None):
                 raise RuntimeError("CH4 전용 DB 및 로컬 모델 설정 초기화에 실패했습니다.") from None
         prepare_samples(data_dir)
         app.state.services = SimpleNamespace(
-            policies=PgPolicyIndex(get_vector_store("ch4_personal_policy_v1", runtime), runtime.chat)
+            policies=PgPolicyIndex(get_vector_store("ch4_personal_policy_v1", runtime), runtime)
             if runtime else PolicyIndex(get_vector_store(settings.chatbot_collection)),
             catalog=PgCatalog(runtime, read_products()) if runtime else Catalog(get_vector_store(settings.recommend_collection)))
         app.state.data_dir = data_dir
         app.state.runtime = runtime
         logger.info("lifespan ready execution=%s backend=%s embeddings_ready=%s chat_ready=%s", execution,
-                    "pgvector" if runtime else "in_memory", bool(runtime), bool(runtime))
+                    "langchain_pgvector" if runtime else "in_memory", bool(runtime), bool(runtime))
         try:
             yield
         finally:
@@ -69,13 +69,13 @@ def create_app(data_dir: Path | None = None):
     @app.get("/health")
     def health() -> APIResponse[dict]:
         if app.state.runtime:
-            return APIResponse.ok({"execution": "live", "ready": True, "backend": "pgvector",
+            return APIResponse.ok({"execution": "live", "ready": True, "backend": "langchain_pgvector",
                                    "external_calls_enabled": True, "embedding_dimensions": app.state.runtime.dimensions})
         return ok({"ready": True, "backend": "in_memory", "external_calls_enabled": False})
 
     @app.post("/v1/chatbot/chunks/preview")
     def chunks_preview(request: PreviewRequest) -> APIResponse[dict]:
-        return ok(preview(request))
+        return ok(preview(request), live=app.state.runtime is not None)
 
     @app.post("/v1/chatbot/documents/index")
     def documents_index(request: IndexRequest) -> APIResponse[dict]:

@@ -17,6 +17,7 @@ dependencies = [
 catalog-eval = [
     "ragas==0.4.4",
     "datasets==5.2.0",
+    "langchain-postgres==0.0.19",
     "psycopg[binary]==3.3.9",
     "python-dotenv==1.2.4",
 ]

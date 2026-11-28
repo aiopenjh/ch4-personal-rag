@@ -2,13 +2,11 @@
 from dataclasses import dataclass
 import hashlib
 from importlib import import_module
-import json
 import math
 import re
 from typing import Any, Protocol
 
 from langchain_core.embeddings import Embeddings
-from langchain_core.documents import Document
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.vectorstores import InMemoryVectorStore, VectorStore
@@ -45,11 +43,11 @@ class OfflineEmbeddings(Embeddings):
         return [self._embed(text) for text in texts]
 
 
-def _load_model(path, model, contract):
+def _load_model(path, model, contract, **options):
     module, separator, name = path.partition(":")
     if not separator or not module or not name:
         raise ValueError("모델 클래스는 package.module:Class 형식이어야 합니다.")
-    instance = getattr(import_module(module), name)(model=model)
+    instance = getattr(import_module(module), name)(model=model, **options)
     if not isinstance(instance, contract):
         raise TypeError("모델이 필요한 LangChain 인터페이스를 구현하지 않습니다.")
     return instance
@@ -58,7 +56,8 @@ def _load_model(path, model, contract):
 def get_llm(config: LiveSettings | None = None) -> BaseChatModel:
     if config is None:
         return FakeListChatModel(responses=["오프라인 모델 대역입니다."])
-    return _load_model(config.chat_class, config.chat_model, BaseChatModel)
+    options = {"reasoning_effort": config.reasoning_effort} if config.reasoning_effort else {}
+    return _load_model(config.chat_class, config.chat_model, BaseChatModel, **options)
 
 
 def get_embeddings(config: LiveSettings | None = None) -> Embeddings:
@@ -68,11 +67,18 @@ def get_embeddings(config: LiveSettings | None = None) -> Embeddings:
 
 
 def get_vector_store(collection_name: str, runtime=None) -> VectorStore:
-    if runtime is not None:
-        if collection_name != "ch4_personal_policy_v1":
-            raise ValueError("지원하지 않는 CH4 문서 컬렉션입니다.")
-        return PgPolicyVectorStore(runtime)
-    return InMemoryVectorStore(embedding=get_embeddings())
+    if runtime is None:
+        return InMemoryVectorStore(embedding=get_embeddings())
+    from langchain_postgres import PGVector
+    from langchain_postgres.vectorstores import DistanceStrategy
+
+    from sqlalchemy.engine import make_url
+
+    database_url = make_url(personal_database_url(runtime.config.database_url)).set(drivername="postgresql+psycopg")
+    return PGVector(embeddings=runtime.embeddings, connection=database_url.render_as_string(hide_password=False),
+                    collection_name=collection_name,
+                    embedding_length=runtime.dimensions, distance_strategy=DistanceStrategy.COSINE,
+                    use_jsonb=True, create_extension=False)
 
 
 class DBConnection(Protocol):
@@ -100,85 +106,6 @@ class LiveRuntime:
 
     def connect(self):
         return get_raw_db_connection(self.config)
-
-
-class PgPolicyVectorStore(VectorStore):
-    def __init__(self, runtime):
-        self.runtime = runtime
-        self.model_key = f"{runtime.config.embedding_class}:{runtime.config.embedding_model}"
-        with runtime.connect() as conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS ch4_personal_policy_v1 (
-                id text PRIMARY KEY, doc_id text NOT NULL, department text NOT NULL,
-                content_hash text NOT NULL, model_key text NOT NULL, body text NOT NULL,
-                metadata jsonb NOT NULL, embedding vector(1536) NOT NULL)""")
-
-    @property
-    def embeddings(self) -> Embeddings:
-        return self.runtime.embeddings
-
-    @classmethod
-    def from_texts(cls, texts, embedding, metadatas=None, *, runtime, **kwargs):
-        if embedding is not runtime.embeddings:
-            raise ValueError("실행 설정의 임베딩을 사용하세요.")
-        store = cls(runtime)
-        store.add_texts(texts, metadatas, **kwargs)
-        return store
-
-    def add_texts(self, texts, metadatas=None, **kwargs):
-        if metadatas is None:
-            raise ValueError("CH4 문서 적재에는 청크 메타데이터가 필요합니다.")
-        docs = [Document(id=meta["chunk_id"], page_content=text, metadata=meta)
-                for text, meta in zip(texts, metadatas, strict=True)]
-        with self.runtime.connect() as conn:
-            self._upsert(conn, docs)
-        return [doc.id for doc in docs]
-
-    def _upsert(self, conn, docs):
-        if not docs:
-            return
-        vectors = self.embeddings.embed_documents([doc.page_content for doc in docs])
-        with conn.cursor() as cursor:
-            cursor.executemany("""INSERT INTO ch4_personal_policy_v1
-                (id, doc_id, department, content_hash, model_key, body, metadata, embedding)
-                VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb,%s::vector)
-                ON CONFLICT (id) DO UPDATE SET doc_id=excluded.doc_id, department=excluded.department,
-                content_hash=excluded.content_hash, model_key=excluded.model_key, body=excluded.body,
-                metadata=excluded.metadata, embedding=excluded.embedding""",
-                [(doc.id, doc.metadata["doc_id"], doc.metadata["department"], doc.metadata["content_hash"],
-                  self.model_key, doc.page_content, json.dumps(doc.metadata, ensure_ascii=False),
-                  json.dumps(vector, allow_nan=False)) for doc, vector in zip(docs, vectors, strict=True)])
-
-    def _fetch_existing_hashes(self, conn, doc_ids):
-        return {cid: (digest, model) for cid, digest, model in conn.execute(
-            "SELECT id, content_hash, model_key FROM ch4_personal_policy_v1 WHERE doc_id = ANY(%s)",
-            (doc_ids,))}
-
-    def replace_document_chunks(self, doc_ids, chunks):
-        with self.runtime.connect() as conn:
-            for doc_id in sorted(doc_ids):
-                conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("ch4_policy:" + doc_id,))
-            existing = self._fetch_existing_hashes(conn, doc_ids)
-            changed = [doc for cid, doc in chunks.items()
-                       if existing.get(cid) != (doc.metadata["content_hash"], self.model_key)]
-            removed = sorted(existing.keys() - chunks.keys())
-            self._upsert(conn, changed)
-            if removed:
-                conn.execute("DELETE FROM ch4_personal_policy_v1 WHERE id = ANY(%s)", (removed,))
-        return {"indexed_chunks": len(changed), "skipped_chunks": len(chunks) - len(changed),
-                "deleted_chunks": len(removed)}
-
-    def similarity_search_with_score(self, query, k=4, **kwargs):
-        department = (kwargs.get("filter") or {}).get("department")
-        vector = json.dumps(self.embeddings.embed_query(query), allow_nan=False)
-        with self.runtime.connect() as conn:
-            rows = conn.execute("""SELECT body, metadata, 1 - (embedding <=> %s::vector) AS similarity
-                FROM ch4_personal_policy_v1 WHERE model_key = %s AND (%s::text IS NULL OR department = %s)
-                ORDER BY similarity DESC, id LIMIT %s""",
-                (vector, self.model_key, department, department, k)).fetchall()
-        return [(Document(page_content=body, metadata=meta), score) for body, meta, score in rows]
-
-    def similarity_search(self, query, k=4, **kwargs):
-        return [doc for doc, _ in self.similarity_search_with_score(query, k, **kwargs)]
 
 
 def initialize_runtime(config: LiveSettings) -> LiveRuntime:

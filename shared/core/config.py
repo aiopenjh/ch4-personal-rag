@@ -22,6 +22,7 @@ class LiveSettings:
     chat_model: str
     embedding_class: str
     embedding_model: str
+    reasoning_effort: str | None = None
 
     @classmethod
     def from_env(cls):
@@ -32,7 +33,7 @@ class LiveSettings:
         if missing:
             raise ValueError("필수 환경변수 누락: " + ", ".join(missing))
         values[0] = personal_database_url(values[0])
-        return cls(*values)
+        return cls(*values, reasoning_effort=os.getenv("CH4_REASONING_EFFORT") or None)
 
 
 def personal_database_url(value):

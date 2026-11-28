@@ -12,9 +12,8 @@ from pydantic import BaseModel
 from shared.core.config import LiveSettings
 from shared.core.exceptions import SharedException
 from shared.core.vector_store import initialize_runtime
-from shared.services.recommend import (CATALOG_TABLE as TABLE, catalog_tokens as tokens,
-                                       catalog_fingerprint, initialize_catalog as initialize, product_text, ranked_products,
-                                       sync_catalog)
+from shared.services.recommend import (catalog_fingerprint, catalog_fingerprints, catalog_store,
+                                       catalog_tokens as tokens, product_text, ranked_products, sync_catalog)
 
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "data/korean_products.json"
@@ -89,8 +88,8 @@ def answer(chat, question, ranked, bodies):
     return response, contexts
 
 
-def retrieve(conn, vector, question, ids, texts, bm25, top_k=5):
-    dense, candidates = ranked_products(conn, vector, question, ids, texts, bm25)
+def retrieve(store, vector, question, ids, texts, bm25, top_k=5):
+    dense, candidates = ranked_products(store, vector, question, ids, texts, bm25)
     return dense[:top_k], candidates[:10]
 
 
@@ -160,44 +159,43 @@ def collect_live(products, cases, runtime, modes=MODES):
     texts = [tokens(bodies[key]) for key in ids]
     bm25 = BM25Okapi(texts)
     records = {mode: [] for mode in modes}
-    with runtime.connect() as conn:
-        saved = dict(conn.execute(f"SELECT id, fingerprint FROM {TABLE}").fetchall())
-        if any(saved.get(i) != catalog_fingerprint(runtime.config.embedding_model, products[i])[0] for i in ids):
-            raise SharedException("공식 상품 색인과 임베딩 모델을 먼저 동기화하세요.", status_code=409,
-                                  error_code="CATALOG_SYNC_REQUIRED")
-        for case in cases:
-            question = case["question"]
+    store = catalog_store(runtime)
+    saved = catalog_fingerprints(store, ids)
+    if any(saved.get(i) != catalog_fingerprint(runtime.config.embedding_model, products[i]) for i in ids):
+        raise SharedException("공식 상품 색인과 임베딩 모델을 먼저 동기화하세요.", status_code=409,
+                              error_code="CATALOG_SYNC_REQUIRED")
+    for case in cases:
+        question = case["question"]
+        started = time.monotonic()
+        retrieval_error = None
+        try:
+            vector = runtime.embeddings.embed_query(question)
+            dense, candidates = retrieve(store, vector, question, ids, texts, bm25)
+        except Exception as exc:
+            retrieval_error = {"stage": "retrieval", "type": type(exc).__name__}
+        retrieve_seconds = time.monotonic() - started
+        for mode in modes:
             started = time.monotonic()
-            retrieval_error = None
-            try:
-                vector = json.dumps(runtime.embeddings.embed_query(question), allow_nan=False)
-                with conn.transaction():
-                    dense, candidates = retrieve(conn, vector, question, ids, texts, bm25)
-            except Exception as exc:
-                retrieval_error = {"stage": "retrieval", "type": type(exc).__name__}
-            retrieve_seconds = time.monotonic() - started
-            for mode in modes:
-                started = time.monotonic()
-                error = retrieval_error
-                ranked, contexts, response = [], [], None
-                if error is None:
-                    try:
-                        ranked = dense if mode == "vector_only" else rerank(runtime.chat, question, candidates, bodies, 5)
-                    except Exception as exc:
-                        error = {"stage": "rerank", "type": type(exc).__name__}
-                if error is None:
-                    contexts = [bodies[key] for key in ranked]
-                    try:
-                        response, contexts = answer(runtime.chat, question, ranked, bodies)
-                    except Exception as exc:
-                        error = {"stage": "answer", "type": type(exc).__name__}
-                ranks = {key: i for i, key in enumerate(ranked, 1)}
-                records[mode].append({"id": case["id"], "type": case["type"], "question": question,
-                    "reference": case["reference"], "answer": response, "contexts": contexts,
-                    "retrieved_ids": ranked, "expected_ranks": {t["id"]: ranks.get(t["id"]) for t in case["targets"]},
-                    "shared_retrieval_seconds": round(retrieve_seconds, 3),
-                    "rerank_and_answer_seconds": round(time.monotonic() - started, 3),
-                    "error": error, "metrics": dict.fromkeys(METRICS)})
+            error = retrieval_error
+            ranked, contexts, response = [], [], None
+            if error is None:
+                try:
+                    ranked = dense if mode == "vector_only" else rerank(runtime.chat, question, candidates, bodies, 5)
+                except Exception as exc:
+                    error = {"stage": "rerank", "type": type(exc).__name__}
+            if error is None:
+                contexts = [bodies[key] for key in ranked]
+                try:
+                    response, contexts = answer(runtime.chat, question, ranked, bodies)
+                except Exception as exc:
+                    error = {"stage": "answer", "type": type(exc).__name__}
+            ranks = {key: i for i, key in enumerate(ranked, 1)}
+            records[mode].append({"id": case["id"], "type": case["type"], "question": question,
+                "reference": case["reference"], "answer": response, "contexts": contexts,
+                "retrieved_ids": ranked, "expected_ranks": {t["id"]: ranks.get(t["id"]) for t in case["targets"]},
+                "shared_retrieval_seconds": round(retrieve_seconds, 3),
+                "rerank_and_answer_seconds": round(time.monotonic() - started, 3),
+                "error": error, "metrics": dict.fromkeys(METRICS)})
     return records
 
 
@@ -221,18 +219,14 @@ def score_live(records, runtime):
 
 def run_live(products, cases, runtime):
     model = runtime.config.embedding_model
-    def embed_batch(texts):
-        return [json.dumps(v, allow_nan=False) for v in runtime.embeddings.embed_documents(texts)]
-
-    with runtime.connect() as conn:
-        initialize(conn)
-        first = sync_catalog(conn, embed_batch, model, products)
-        second = sync_catalog(conn, embed_batch, model, products)
+    store = catalog_store(runtime)
+    first = sync_catalog(store, model, products)
+    second = sync_catalog(store, model, products)
     records = collect_live(products, cases, runtime)
     for mode in MODES:
         score_live(records[mode], runtime)
     return {"official_ragas": True, "model": runtime.config.chat_model, "embedding_model": model,
-            "catalog_git_blob": BLOB, "sync_first": first, "sync_second": second,
+            "catalog_git_blob": BLOB, "backend": "langchain_pgvector", "sync_first": first, "sync_second": second,
             "comparison": compare(records), "runs": records}
 
 

@@ -1,30 +1,30 @@
 # CH4 개인 과제 · 주거 RAG와 상품 검색 평가
 
-CH4의 공통 API, 문서 챗봇, 상품 추천, RAG 평가를 하나의 개인 작업본에서 검증한다. FastAPI의 기본 실행은 가상 주거 자료를 쓰는 오프라인 모드다. 명시적으로 실연동을 선택하면 CH4 전용 DB와 로컬 모델을 초기화한다. 공식 상품 1,000건의 골든 QA 9문항은 두 검색 방식으로 비교했다. [공식 CH4 안내](https://app.notion.com/p/466578ecea3183a9a4ed01401f4b237d) · [상세 발제](https://app.notion.com/p/819578ecea31828889ba016e95d7b7e2)
+CH4의 공통 API, 문서 챗봇, 상품 추천, RAG 평가를 하나의 개인 작업본에서 검증한다. FastAPI의 기본 실행은 가상 주거 자료를 쓰는 오프라인 모드다. 명시적으로 실연동을 선택하면 CH4 전용 DB와 로컬 모델을 초기화한다. 공식 상품 1,000건의 골든 QA 9문항은 두 검색 방식으로 비교했다. [공식 CH4 안내](https://app.notion.com/p/466578ecea3183a9a4ed01401f4b237d) · [상세 채점표](https://app.notion.com/p/b42578ecea318372bd8c81b86e14b1d9)
 
 주제 재사용만 확인됐고 세부 요건을 주거 자료로 대체할 수 있는지는 미확인이다. 상품 평가는 튜터의 카탈로그와 이 개인 과제에서 만든 골든 QA를 사용했다.
 
 ## 발제 체크리스트
 
-| 과제 | 구현·검증 범위 | 실측·실행 증빙 | 미완료 |
+| 과제 | 기본 발제 구현 | 실제 localhost HTTP | 심화·남은 확인 |
 | --- | --- | --- | --- |
-| 1. FastAPI 공통 인프라 | `lifespan`, `APIResponse`, 표준 400·422·500 응답, `BaseChatModel`·`Embeddings`·`VectorStore`·DB Protocol | 별도 실연동으로 PGVector·채팅·임베딩 시작 확인, Swagger·표준 422 실제 HTTP 확인 | 제출용 화면 캡처 |
-| 2. 문서 챗봇 | 청킹 비교, 전용 PGVector의 해시 기반 증분 적재, 부서·유사도 필터, 구조화 인용 | 가상 규정으로 실제 HTTP 적재·스킵·이전 청크 제거·부서 격리·인용 확인 | 제출용 화면 캡처 |
-| 3. 활동로그 상품 추천 | 공식 카탈로그 배치·증분 적재, 모델코드·RRF 검색, 활동로그 이원 질의와 구조화 재정렬 | 실제 HTTP로 1,000건 적재·재호출 1,000건 스킵, 정확 모델 1위, 활동로그 추천 조건 확인 | 제출용 화면 캡처 또는 영상 |
-| 4. RAGAS 평가·회귀 | 공식 골든 QA 조회, 저장 실측 검증·회귀, 선택 새 평가의 검색·답변·RAGAS 실행 | 기존 9문항 72개 점수와 회귀 결과를 HTTP로 검증, 새 HTTP 평가에서 모드별 1문항·4지표 확인 | 제출용 화면 캡처와 새 경로에서의 전체 9문항 반복 측정 |
+| 1. FastAPI 공통 | 수업 `chapter02/shared/core`와 `src/main.py` 흐름을 따라 `uv` 잠금, 공통 팩토리, 로거, `lifespan`으로 샘플과 두 컬렉션을 준비한다. 실연동 저장소는 LangChain `PGVector`의 JSONB·코사인이다. | `/health`, Swagger 200. 업무 오류 400, 필드별 422, 제어된 서비스 예외 500을 공통 응답으로 확인했다. | 모델을 환경에서 교체할 수 있다. 발제 지정 채팅 모델·추론 설정은 접근 권한으로 실연동 미확인이다. |
+| 2. 문서 챗봇 | 계층 구분자로 두 크기를 비교한다. `PolicyMetadata`, SHA-256과 기존 해시를 대조해 증분 적재한다. 부서 JSONB 사전 필터와 코사인 유사도 임계치 적용 후 답변의 인용 번호를 검색 청크에 연결한다. | 프리뷰 small 12 / large 6. 신규 1 → 동일 스킵 1 → 변경 신규 1·삭제 1 → 재시작 후 스킵 1. 원문 청크 인용, 다른 부서·높은 임계치의 빈 출처를 확인했다. | 트랜잭션으로 변경·삭제를 함께 반영한다. 인용 범위는 검증하며, 모든 답변 주장의 의미상 일치까지 보장하는 별도 판정은 없다. |
+| 3. 활동로그 상품 추천 | 공식 `korean_products` 1,000건을 100건씩 동기화한다. 모델코드 원형·부분 토큰, BM25·PGVector 가중 RRF, 예산·카테고리 사전 필터, 활동별 키워드·시맨틱 질의와 재정렬을 구현했다. | 1,000건 적재 → 1,000건 스킵. 정확 코드와 부분 코드+필터에서 `17Z90S-KR0001` 1위. 같은 질문에 다른 활동로그를 넣어 16GB·32GB의 서로 다른 1위, 한 줄 사양과 사유를 확인했다. | 두 합성 활동 사례를 확인했다. 파생 모델 전반의 순위 안정성은 미검증이다. |
+| 4. RAGAS·회귀 | 골든 QA 3유형, 실제 검색·생성 2모드, Dataset 및 LangChain 평가 래퍼, 4지표, 실패 진단과 짝지은 회귀를 구현했다. | 새 LangChain 경로의 `CAT-01`에서 모드별 4/4 지표를 측정했다. 기존 자체 SQL의 9문항 72개 점수와 회귀는 `saved` HTTP로 다시 확인했다. | 현재 LangChain 경로 전체 9문항은 미실행이다. 별도 평가 호환 어댑터는 현재 경로에 필요하지 않아 추가하지 않았다. |
 
-위 표는 현재 상태다. 기존 문서는 오프라인 준비 시점의 결정과 검증 기록을 보존한다. 제출용 README 캡처·시연 영상, 재현 환경 점검, 이해도 검토는 남아 있다.
+실연동에는 발제의 API 경로를 그대로 사용한다. 오프라인 모드는 키 없이 API를 확인하는 용도로 제공한다. 화면 캡처·시연 영상과 실제 제출은 남아 있다.
 
 ## 사전 요구사항
 
 - 공통 실행에는 Python 3.13 이상과 `uv`를 사용한다. 명령은 프로젝트 루트에서 실행한다. Windows 예시는 PowerShell 7 기준이다.
 - 오프라인 FastAPI에는 DB와 API 키가 필요 없다. 문서와 상품은 메모리 저장소와 128차원 해시 벡터를 사용하며 서버를 다시 시작하면 색인이 초기화된다.
-- 실측 CLI에는 `catalog-eval` 추가 의존성, `vector` 확장이 설치된 전용 로컬 PostgreSQL `ch4_personal`, 모델 인증 환경이 필요하다. 확인한 포트는 `127.0.0.1:5544`이고, 접속 URL은 `postgresql://<user>:<password>@127.0.0.1:5544/ch4_personal` 형식이다. CLI가 사용하는 상품 테이블은 `ch4_personal_catalog_v1`이다.
+- 실측 CLI에는 `catalog-eval` 추가 의존성, `vector` 확장이 설치된 전용 로컬 PostgreSQL `ch4_personal`, 모델 인증 환경이 필요하다. 확인한 포트는 `127.0.0.1:5544`이고, 접속 URL은 `postgresql://<user>:<password>@127.0.0.1:5544/ch4_personal` 형식이다. 실연동의 LangChain 컬렉션은 `ch4_personal_policy_v1`, `korean_products`다.
 
 ## FastAPI 실행 및 Swagger 확인
 
 ```powershell
-uv sync
+uv sync --locked
 uv run --no-sync python -B -m uvicorn src.main:app --host 127.0.0.1 --port 8520
 ```
 
@@ -45,7 +45,7 @@ Invoke-RestMethod "$base/v1/evaluations/dataset"
 
 ### 실연동 모드
 
-CH4 전용 DB를 실행하고 `vector` 확장을 준비한다. `uv sync --extra catalog-eval`로 DB 및 평가 의존성을 설치한 뒤, 사용하는 채팅·임베딩 드라이버도 로컬 환경에 설치한다. 앱은 `model=`을 받는 LangChain `BaseChatModel`, `Embeddings` 구현체를 로컬 환경변수로 선택한다. 드라이버의 인증 값은 해당 실행 환경에만 둔다. 임베딩 모델은 1,536차원 출력을 지원해야 한다.
+CH4 전용 DB를 실행하고 `vector` 확장을 준비한다. `uv sync --locked --extra catalog-eval`로 DB 및 평가 의존성을 설치한 뒤, 설정할 채팅·임베딩 드라이버가 환경에 없다면 해당 환경에 따로 설치한다. 잠금 파일은 앱 및 평가 의존성을 고정한다. 앱은 `model=`을 받는 LangChain `BaseChatModel`, `Embeddings` 구현체를 로컬 환경변수로 선택한다. 드라이버의 인증 값은 해당 실행 환경에만 둔다. 임베딩 모델은 1,536차원 출력을 지원해야 한다.
 
 | 실행 환경변수 | 값 |
 | --- | --- |
@@ -53,8 +53,12 @@ CH4 전용 DB를 실행하고 `vector` 확장을 준비한다. `uv sync --extra 
 | `CH4_DATABASE_URL` | CH4 전용 `127.0.0.1:5544/ch4_personal` 접속 URL |
 | `CH4_CHAT_CLASS`, `CH4_EMBEDDING_CLASS` | 설치한 드라이버의 `package.module:Class` |
 | `CH4_CHAT_MODEL`, `CH4_EMBEDDING_MODEL` | 해당 드라이버에서 사용할 모델 이름 |
+| `CH4_REASONING_EFFORT` | 선택 사항. 발제 추론 설정을 재현할 때 `low`. 드라이버 지원 필요 |
 
-위 값을 같은 터미널에 설정하고 오프라인 실행과 같은 `uvicorn` 명령으로 시작한다. 시작 시 DB와 `vector` 확장을 확인한 뒤, 학습용 짧은 문구로 채팅·임베딩을 각각 1회 확인한다. 검증한 HTTP 결과는 `/health` 200 (`backend=pgvector`, `embedding_dimensions=1536`), `/docs` 200, OpenAPI의 과제 경로 9개, 빈 질문의 표준 422다.
+위 값을 같은 터미널에 설정하고 오프라인 실행과 같은 `uvicorn` 명령으로 시작한다. 시작 시 DB와 `vector` 확장을 확인한 뒤, 학습용 짧은 문구로 채팅·임베딩을 각각 1회 확인한다. 검증한 HTTP 결과는 `/health` 200 (`backend=langchain_pgvector`, `embedding_dimensions=1536`), `/docs` 200, OpenAPI의 과제 경로 9개, 빈 질문의 표준 422다.
+
+
+수업 기본 구조와의 차이는 모델 선택과 저장 쓰기 방식이다. 발제 지정 채팅 조합은 이 검증 환경에서 HTTP 403을 반환했다. 실제 응답은 접근 가능한 기존 모델로 확인했다. 벡터 검색은 LangChain PGVector를 사용하고, 문서의 기존 해시 조회와 새 청크 반영·삭제만 동일 컬렉션에 한 트랜잭션으로 처리한다. 상품은 공식 카탈로그에서 `KoreanProductMetadata`를 구성해 JSONB에 저장한다. 표준 키의 실제 저장은 공식 상품 1건으로 확인했다.
 
 #### 문서 챗봇 확인
 
@@ -83,7 +87,7 @@ $activity = @{question='램 32GB인 17Z90S-KR0009가 우선입니다. 조건에 
 Invoke-RestMethod -Method Post "$base/v1/recommend/personalized" -ContentType 'application/json; charset=utf-8' -Body ($activity | ConvertTo-Json -Depth 4)
 ```
 
-빈 검증 스키마에서 공식 1,000건을 100개씩 10배치로 적재했고, 두 번째 호출은 1,000건을 스킵했다. 기존 색인이 있는 환경에서는 첫 호출부터 스킵될 수 있다. 정확 모델코드 검색에서 `17Z90S-KR0001`이 1위였고, 합성 활동로그 추천에서 `17Z90S-KR0009`가 1위였다. 추천 응답의 두 검색 질의, 32GB 사양, 클릭 근거와 예산 필터를 확인했다.
+빈 검증 스키마에 공식 상품 1,000건을 100개씩 10배치로 적재했고, 두 번째 호출은 1,000건을 스킵했다. 기존 색인이 있는 환경에서는 첫 호출부터 스킵될 수 있다. 정확 코드와 `KR0001` 부분 코드(노트북, 170만원 상한)는 모두 `17Z90S-KR0001`이 1위였다. 같은 자연어 질문에 16GB와 32GB 검색·클릭·예산을 각각 기록하니 `17Z90S-KR0001`과 `17Z90S-KR0009`가 각각 1위였다. 두 답변에서 키워드·시맨틱 질의, 한 줄 사양, 클릭·예산 근거를 확인했다.
 
 #### 평가와 회귀 API 확인
 
@@ -99,14 +103,36 @@ $run.data | Select-Object source, evaluation_status, cases, metrics, diagnostics
 
 새 모델 측정은 `source="fresh"`, `collect_only=false`로 요청한다. 먼저 공식 카탈로그 동기화를 마친다. 예를 들어 `{"mode":"hybrid_rerank","source":"fresh","collect_only":false,"question_ids":["CAT-01"]}`을 `/run`에 보내면 지정한 한 문항을 검색·생성·채점한다. `question_ids`를 생략하면 9문항을 처리한다. 새 API 결과는 저장된 전체 실측을 덮어쓰지 않는다.
 
-검증에서 `/dataset`은 9문항, 두 `saved` 실행은 전체 지표 72개를 반환했다. 벡터 단독은 `RETRIEVAL_FAILURE` 5문항, `/regression`은 9쌍과 `regression_passed=true`였다. 1문항 예비 파일은 409로 거절했다. `fresh`는 같은 한 문항을 두 모드에서 실행해 모드별 4지표를 새로 측정했다.
+`/dataset`은 9문항, 두 `saved` 응답은 기존 자체 SQL 실행의 지표 72개를 반환했다. 벡터 단독의 `RETRIEVAL_FAILURE`는 5문항이었다. `/regression`은 9쌍과 `regression_passed=true`를 반환했다. 과거 검증에서 1문항 예비 파일은 409로 거절했다. 이번 LangChain 경로의 `fresh`는 같은 `CAT-01`을 양쪽에서 모드별 4/4 지표로 측정했다.
+
+### 실제 HTTP 결과 발췌
+
+2026-11-28에 Uvicorn을 띄우고 실제 localhost HTTP 응답에서 확인한 항목이다. `saved`는 저장된 실측 재사용, `fresh`는 이 연결로 새로 측정한 결과다.
+
+```text
+GET  /health                              200 backend=langchain_pgvector dimensions=1536
+GET  /docs                                200 Swagger UI HTML
+POST /v1/chatbot/ask                      422 REQUEST_VALIDATION_ERROR field=question
+POST /v1/chatbot/ask                      500 INTERNAL_SERVER_ERROR (제어된 서비스 예외)
+POST /v1/chatbot/chunks/preview           200 small.count=12 large.count=6
+POST /v1/chatbot/documents/index          200 indexed=1 → skipped=1 → indexed=1/deleted=1
+POST /v1/chatbot/ask                      200 answered sources=1 / 부서 불일치 insufficient_evidence sources=0
+POST /v1/recommend/catalog/sync           200 indexed=1,000 [100×10] → skipped=1,000
+POST /v1/recommend/search/hybrid         200 17Z90S-KR0001 rank=1
+POST /v1/recommend/personalized          200 16GB: 17Z90S-KR0001 / 32GB: 17Z90S-KR0009
+GET  /v1/evaluations/dataset              200 cases=9 types=3
+POST /v1/evaluations/run                  200 saved vector_only cases=9 RETRIEVAL_FAILURE=5
+POST /v1/evaluations/run                  200 fresh CAT-01 vector_only=4/4 hybrid_rerank=4/4
+POST /v1/evaluations/regression           200 saved paired_cases=9 regression_passed=true
+```
+
 
 ## 공식 상품 골든 QA 재현
 
 [튜터 상품 카탈로그](https://github.com/yonggyo1125/rag_practice/blob/f050442e4a804dddbebdfd47fcc66a75c5343a72/rag-enterprise-api/data/korean_products.json)의 상품 1,000건을 사용한다. 카탈로그 Git blob SHA는 `539b5b58697c9ea7634a0291017bd65243e18599`다. 골든 QA는 모델코드 정확 매칭, 단일 상품 질의, 상품 간 비교 각 3문항이다. 사전 확인은 상품 ID·모델명·정답의 수치나 사양을 원본과 대조한다. [카탈로그](data/korean_products.json) · [골든 QA](data/catalog_golden_qa.json)
 
 ```powershell
-uv sync --extra catalog-eval
+uv sync --locked --extra catalog-eval
 uv run --no-sync python -B -X utf8 -m src.catalog_eval
 ```
 
@@ -125,11 +151,11 @@ try {
 }
 ```
 
-CLI는 처음 적재할 때 상품을 최대 100건씩 처리하고, 동일한 모델·데이터 지문의 상품은 건너뛴다. 이번 실측의 두 동기화 모두 기존 1,000건을 재사용했다. `vector_only`는 PGVector 코사인 검색 상위 5개를, `hybrid_rerank`는 BM25·PGVector 순위를 가중 RRF로 결합하고 LLM이 재정렬한 상위 5개를 답변에 사용한다. RAGAS에는 실제 답변과 동일한 순서로 문맥을 전달한다. 골든 답변은 생성 입력에서 제외하고 RAGAS의 기준 답변에만 사용한다.
+CLI는 처음 적재할 때 상품을 최대 100건씩 처리하고, 동일한 모델·데이터 지문의 상품은 건너뛴다. 아래의 과거 실측 실행은 두 동기화에서 모두 기존 자체 SQL 색인 1,000건을 재사용했다. 현재 CLI는 LangChain PGVector 컬렉션에서 색인을 준비한다. `vector_only`는 PGVector 코사인 검색 상위 5개를, `hybrid_rerank`는 BM25·PGVector 순위를 가중 RRF로 결합하고 LLM이 재정렬한 상위 5개를 답변에 사용한다. RAGAS에는 실제 답변과 동일한 순서로 문맥을 전달한다. 골든 답변은 생성 입력에서 제외하고 RAGAS의 기준 답변에만 사용한다.
 
 ## 실측 결과
 
-2026-11-28 전체 실행의 실측값이다. **9문항 × 2모드 × 4지표 = 72개**, 결측 0건이다. 두 모드에서 네 지표를 모두 측정한 동일 문항의 평균을 비교한다. 결측은 JSON에서 `null`, 표에서 빈 칸으로 표시하며 전체 문항이 완결되지 않으면 최종 차이와 회귀 판정을 비운다.
+2026-11-28 자체 SQL PGVector 경로에서 실행한 전체 실측값이다. 현재 LangChain PGVector 경로에서는 전체를 재측정하지 않았다. **9문항 × 2모드 × 4지표 = 72개**, 결측 0건이다. 두 모드에서 네 지표를 모두 측정한 동일 문항의 평균을 비교한다. 결측은 JSON에서 `null`, 표에서 빈 칸으로 표시하며 전체 문항이 완결되지 않으면 최종 차이와 회귀 판정을 비운다.
 
 | RAGAS 0.4.4 지표 · 9문항 평균 | `vector_only` | `hybrid_rerank` | 차이 |
 | --- | ---: | ---: | ---: |
@@ -162,7 +188,6 @@ shared/models.py             문서·상품·활동로그·평가 데이터 계�
 shared/services/             청킹·증분·검색·인용·추천·회귀 로직
 data/                        공식 상품 1,000건과 골든 QA 9문항, 오프라인 가상 자료
 tests/                       오프라인 API와 카탈로그 평가 검증
-docs/                        공식 요건 대조와 기존 실행·증빙 계획
 evidence/                    실측·스모크·실행 로그 · 로컬 보존
 local_reference/             개인 백업 참고 사본 · 로컬 보존
 ```
