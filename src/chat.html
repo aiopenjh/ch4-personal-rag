@@ -196,6 +196,12 @@ const labels = {
 const draftKey = 'ch4-law-question';
 let offline = false;
 let hydeAvailable = false;
+let pendingClarification = null;
+
+function leaseConfirmation(reply) {
+  const brief = reply.replace(/\s+/gu, '').replace(/[.!。！]+$/u, '');
+  return /^(?:(?:네|예)[,.]?)?(전세|월세)(?:(?:임대차)?계약)?(?:요|이요|예요|에요|입니다)?$/u.exec(brief)?.[1] ?? null;
+}
 
 function updateTechnicalOptions() {
   hyde.disabled = !hydeAvailable || byId('mode-tools').checked;
@@ -352,6 +358,12 @@ form.addEventListener('submit', async (event) => {
   const tool = byId('mode-tools').checked;
   const mode = tool ? '도구' : '일반';
   const body = {question};
+  const confirmedLease = pendingClarification ? leaseConfirmation(question) : null;
+  if (confirmedLease) {
+    body.question = pendingClarification;
+    body.confirmed_lease = confirmedLease;
+  }
+  pendingClarification = null;
   if (byId('law').value) body.law_name = byId('law').value;
   if (byId('snapshot').value) body.snapshot = byId('snapshot').value;
   if (byId('similarity').value !== '') body.min_similarity = Number(byId('similarity').value);
@@ -362,10 +374,11 @@ form.addEventListener('submit', async (event) => {
   try {
     const result = await api(tool ? '/v1/chatbot/ask/tools' : '/v1/chatbot/ask', body);
     if (result.status === 'offline_preview') {
-      const {question:query, ...scope} = body;
+      const {question:query, confirmed_lease, ...scope} = body;
       const preview = await api('/v1/laws/search', {query, ...scope});
       result.sources = preview.items;
     }
+    if (result.status === 'needs_clarification' && !confirmedLease) pendingClarification = question;
     show(question, mode, result);
   } catch (error) {
     show(question, mode, {answer:error.status ? error.message : '서버 연결을 확인한 뒤 다시 보내 주세요.'}, errorLabel(error));

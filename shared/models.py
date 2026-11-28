@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 SearchMode = Literal["vector_only", "hybrid", "hybrid_rerank"]
 EvalMode = Literal["vector_only", "hybrid_rerank"]
 Question = Annotated[str, Field(min_length=1, max_length=800)]
+LeaseType = Literal["전세", "월세"]
 
 
 class RequestModel(BaseModel):
@@ -35,14 +36,24 @@ class SearchScope(RequestModel):
     min_similarity: FiniteFloat | None = Field(default=None, ge=0, le=1)
 
 
-class AskRequest(SearchScope):
+class ChatQuestion(SearchScope):
     question: Question
+    confirmed_lease: LeaseType | None = None
+
+    def resolved_question(self) -> str:
+        if self.confirmed_lease is None:
+            return self.question
+        return (f"확인된 질문 대상은 {self.confirmed_lease} 임대차계약입니다. "
+                f"원질문의 불분명한 대상만 이 계약으로 해석합니다.\n원질문: {self.question}")
+
+
+class AskRequest(ChatQuestion):
     mode: EvalMode = "hybrid_rerank"
     hyde: bool = False
 
 
-class ToolAskRequest(SearchScope):
-    question: Question
+class ToolAskRequest(ChatQuestion):
+    pass
 
 
 class SearchRequest(SearchScope):

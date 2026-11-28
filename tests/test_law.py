@@ -184,6 +184,43 @@ class LawApiTests(unittest.TestCase):
         search.assert_not_called()
         tools.assert_not_called()
 
+    def test_confirmed_lease_resolves_only_that_request_in_both_chat_routes(self):
+        index = self.client.app.state.law
+        question = "그게 묵시적으로 갱신됐는데 중간에 나가려면 어떻게 해?"
+        result = {"status": "answered", "answer": "공식 조문 답변 [1]", "sources": []}
+        filters = {"law_name": "주택임대차보호법", "snapshot": "2026-11-28", "min_similarity": 0.35}
+        for path, options, lease in (("/v1/chatbot/ask", {}, "전세"), ("/v1/chatbot/ask", {"hyde": True}, "월세"),
+                                     ("/v1/chatbot/ask/tools", {}, "월세")):
+            with self.subTest(path=path, options=options, lease=lease):
+                with (patch.object(index, "runtime", object()),
+                      patch.object(index, "_structured", side_effect=(
+                          LawQuestionRoute(route="proceed"), LawQuestionRoute(route="needs_clarification"),
+                      )) as classify, patch.object(index, "require_index"),
+                      patch.object(index, "retrieve_for_answer", return_value=([], {"hyde": "applied"})) as search,
+                      patch.object(index, "answer", return_value=result) as answer,
+                      patch("src.main.run_law_tools", return_value=result) as tools):
+                    confirmed = self.client.post(path, json={
+                        "question": question, "confirmed_lease": lease, **filters, **options,
+                    })
+                    standalone = self.client.post(path, json={"question": question, **options})
+                    invalid = self.client.post(path, json={
+                        "question": question, "confirmed_lease": "기타", **options,
+                    })
+                self.assertEqual(confirmed.json()["data"]["status"], "answered")
+                self.assertEqual(standalone.json()["data"]["status"], "needs_clarification")
+                self.assertEqual(invalid.status_code, 422)
+                self.assertEqual(classify.call_args_list[0].args[2], {
+                    "question": question, "confirmed_lease": lease,
+                })
+                self.assertEqual(classify.call_args_list[1].args[2], {"question": question})
+                routed = tools.call_args if path.endswith("/tools") else search.call_args
+                resolved = routed.args[1] if path.endswith("/tools") else routed.args[0]
+                self.assertEqual(routed.kwargs["scope"].model_dump(mode="json", include=set(filters)), filters)
+                self.assertIn(f"{lease} 임대차계약", resolved)
+                self.assertTrue(resolved.endswith(question))
+                if not path.endswith("/tools"):
+                    self.assertEqual(answer.call_args.args[0], resolved)
+
     def test_scope_and_threshold_apply_to_hybrid_results(self):
         query = "주택임대차보호법 제6조의2"
         scoped = self.client.post("/v1/laws/search", json={
